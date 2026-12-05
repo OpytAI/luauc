@@ -2537,14 +2537,14 @@ fn emitCopyStackSlot(self: anytype, destination: u32, source: u32) Error!void {
 }
 
 fn genericForFrameFits(self: anytype, pattern: model.GenericIterationPattern) bool {
-    // forgLoopVariableCount rejects a zero count, stray aux bits, and the ipairs bit unless
-    // the loop publishes exactly two variables. Those shapes stay on the helper, which runerrors.
+    // forgLoopVariableCount rejects a zero count, stray aux bits, and the ipairs bit with more
+    // than two variables. Those shapes stay on the helper, which runerrors.
     const variable_count = pattern.variable_count;
     if (variable_count == 0 or variable_count != (pattern.aux & 0xff))
         return false;
     if ((pattern.aux & 0x7fff_ff00) != 0)
         return false;
-    if ((pattern.aux & 0x8000_0000) != 0 and variable_count != 2)
+    if ((pattern.aux & 0x8000_0000) != 0 and variable_count > 2)
         return false;
     const max_stack: u32 = self.proto.max_stack_size;
     if (pattern.base > max_stack)

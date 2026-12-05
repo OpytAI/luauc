@@ -394,3 +394,33 @@ end
     assert.equal(result.number, Math.trunc(value + Math.sign(value) / Math.sqrt(2) + paddingCount));
   }
 }
+
+// table.insert(t, a .. b) appends a CONCAT result. Luau constant propagation removes the insert's
+// own LOAD_TVALUE because the argument register already holds the CONCAT TValue. The append must
+// still lower when the IR has a NOP in that slot.
+for (const [label, body, expected] of [
+  ["ipairs value", `for _, oid in ipairs(ids) do table.insert(b, "#" .. oid) end`, "#a,#b,#c"],
+  ["pairs value", `for _, oid in pairs(ids) do table.insert(b, oid .. "#") end`, "a#,b#,c#"],
+  ["ipairs key", `for k, _ in ipairs(ids) do table.insert(b, text .. k) end`, "t1,t2,t3"],
+  ["numeric for", `for i = 1, value do table.insert(b, "#" .. ids[i] .. "!") end`, "#a!,#b!,#c!"],
+  // A LOADK argument reaches the append as LOAD_TVALUE K with no register read.
+  ["string literal", `table.insert(b, "x")`, "x"],
+  ["literal in loop", `for _ in ipairs(ids) do table.insert(b, "x") end`, "x,x,x"],
+  ["folded concat", `local p = "q" for _ in ipairs(ids) do table.insert(b, "#" .. p) end`, "#q,#q,#q"],
+  // ipairs with one loop variable sets the ipairs bit with a variable count of one.
+  ["one-variable ipairs", `for k in ipairs(ids) do table.insert(b, ids[k] .. k) end`, "a1,b2,c3"],
+]) {
+  const source = `
+return function(value, text)
+    local ids = { "a", "b", "c" }
+    local b = {}
+    ${body}
+    return #b, table.concat(b, ",")
+end
+`;
+  const compilation = await compilePackage(compiler, profile, pack, [{ name: "main", source }]);
+  const result = invoke(instantiateArtifact(compilation.artifact), 3, "t");
+  assert.equal(result.status, 0, `${label}: ${JSON.stringify(result)}`);
+  assert.equal(result.text, expected, `${label}: ${JSON.stringify(result)}`);
+  assert.equal(result.number, expected.split(",").length, `${label}: ${JSON.stringify(result)}`);
+}

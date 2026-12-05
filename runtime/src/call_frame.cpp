@@ -1925,8 +1925,10 @@ extern "C" void luauc_runtime_v1_forgprep_xnext_fallback(lua_State *L, uint32_t 
 
 static uint32_t forgLoopVariableCount(lua_State *L, uint32_t aux, const char *operation) {
     const uint32_t variableCount = aux & 0xff;
+    // The pinned compiler sets the ipairs bit for one or two loop variables and always reserves
+    // two variable registers, so ra+3 and ra+4 are live for both counts.
     if ((aux & 0x7fffff00) != 0 || variableCount == 0 ||
-        ((aux & 0x80000000) != 0 && variableCount != 2))
+        ((aux & 0x80000000) != 0 && variableCount > 2))
         luaG_runerror(L, "strict AOT %s rejected FORGLOOP aux 0x%08x", operation, aux);
     return variableCount;
 }

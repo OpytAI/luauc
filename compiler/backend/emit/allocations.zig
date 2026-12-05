@@ -807,14 +807,54 @@ fn splitNumberInsertFinish(self: anytype, cluster_start: u32) Error!?u32 {
     return cursor;
 }
 
+/// The register that holds the second table.insert argument, from a guard that exits to the call.
+fn insertArgumentRegister(self: anytype, failure: snapshot_v1.IrOperand, table_register: u32) Error!?u32 {
+    if (!try self.guardFailureIsBuiltin(failure, "table", "insert"))
+        return null;
+    var source: u32 = undefined;
+    if (failure.kind == .block) {
+        const fallback_block = (try self.guardFailureBlock(failure)) orelse return null;
+        const call = try self.instruction(fallback_block.finish - 1);
+        const function_register = self.vmRegisterIndex(try self.operand(call, 0)) catch return null;
+        if ((self.intConstant(try self.operand(call, 1)) catch return null) != 2 or
+            (self.intConstant(try self.operand(call, 2)) catch return null) != 0)
+            return null;
+        source = std.math.add(u32, function_register, 2) catch return null;
+    } else {
+        if (failure.value < 2)
+            return null;
+        const fast_pc = failure.value - 2;
+        const fast_word = try self.snapshot.bytecodeWord(self.proto, fast_pc);
+        if (@as(u8, @truncate(fast_word)) != lop_fastcall2k or
+            ((fast_word >> 8) & 0xff) != 52 or ((fast_word >> 16) & 0xff) != table_register)
+            return null;
+        const call_pc = std.math.add(u32, fast_pc, ((fast_word >> 24) & 0xff) + 1) catch return null;
+        if (call_pc >= self.proto.code_count)
+            return null;
+        const call_word = try self.snapshot.bytecodeWord(self.proto, call_pc);
+        if (@as(u8, @truncate(call_word)) != lop_call or ((call_word >> 16) & 0xff) != 3)
+            return null;
+        source = ((call_word >> 8) & 0xff) + 2;
+    }
+    if (source >= self.proto.max_stack_size)
+        return null;
+    return source;
+}
 pub noinline fn tableInsertAppendPatternAt(self: anytype, cluster_start: u32) Error!?TableInsertAppendPattern {
     const dynamic_commands = [_]snapshot_v1.IrCommand{
         ir_cmd_table_len, .add_int, ir_cmd_table_setnum, .load_tvalue, .store_tvalue, ir_cmd_barrier_table_forward,
     };
+    // Luau constant propagation kills the LOAD_TVALUE when the source register already holds a
+    // known TValue, for example the result of a CONCAT. The store then reuses that earlier load.
+    const published_commands = [_]snapshot_v1.IrCommand{
+        ir_cmd_table_len, .add_int, ir_cmd_table_setnum, .nop, .store_tvalue, ir_cmd_barrier_table_forward,
+    };
     const number_commands = [_]snapshot_v1.IrCommand{
         ir_cmd_table_len, .add_int, ir_cmd_table_setnum, .store_double, .store_tag,
     };
-    const dynamic = try self.commandRangeMatches(cluster_start, &dynamic_commands);
+    const loaded = try self.commandRangeMatches(cluster_start, &dynamic_commands);
+    const published = !loaded and try self.commandRangeMatches(cluster_start, &published_commands);
+    const dynamic = loaded or published;
     const number = !dynamic and try self.commandRangeMatches(cluster_start, &number_commands);
     const split_finish = if (!dynamic and !number) try splitNumberInsertFinish(self, cluster_start) else null;
     if (!dynamic and !number and split_finish == null)
@@ -848,25 +888,56 @@ pub noinline fn tableInsertAppendPatternAt(self: anytype, cluster_start: u32) Er
         return null;
     var source: u32 = undefined;
     var constant_number: ?f64 = null;
+    var constant_id: ?u32 = null;
     if (dynamic) {
-        const load = try self.instruction(cluster_start + 3);
         const store = try self.instruction(cluster_start + 4);
         const barrier = try self.instruction(finish);
-        if (load.operand_count != 1 or store.operand_count != 2 or barrier.operand_count != 3)
+        if (store.operand_count != 2 or barrier.operand_count != 3)
             return null;
-        const source_operand = try self.operand(load, 0);
         const store_destination = try self.operand(store, 0);
         const store_source = try self.operand(store, 1);
         const barrier_pointer = try self.operand(barrier, 0);
         const barrier_source = try self.operand(barrier, 1);
         const barrier_tag = try self.operand(barrier, 2);
-        if (source_operand.kind != .vm_reg or
-            store_destination.kind != .instruction or store_destination.value != cluster_start + 2 or
-            store_source.kind != .instruction or store_source.value != cluster_start + 3 or
-            barrier_pointer.kind != .instruction or barrier_pointer.value != length_pointer.value or
-            barrier_source.kind != .vm_reg or barrier_source.value != source_operand.value or barrier_tag.kind != .undef)
+        if (store_destination.kind != .instruction or store_destination.value != cluster_start + 2 or
+            store_source.kind != .instruction or
+            barrier_pointer.kind != .instruction or barrier_pointer.value != length_pointer.value)
             return null;
-        source = try self.vmRegisterIndex(source_operand);
+        // The helper reads the value from the barrier register and runs its own barrier, so a
+        // known-tag hint from constant propagation does not change the lowering.
+        if (barrier_tag.kind != .undef and
+            (barrier_tag.kind != .constant or (try self.constant(barrier_tag.value)).tagValue() == null))
+            return null;
+        if (loaded) {
+            const load = try self.instruction(cluster_start + 3);
+            if (load.operand_count != 1 or store_source.value != cluster_start + 3)
+                return null;
+            const source_operand = try self.operand(load, 0);
+            if (source_operand.kind != barrier_source.kind or source_operand.value != barrier_source.value)
+                return null;
+            // Luau constant propagation reads a LOADK argument straight from Proto.k. The register
+            // is resolved from the guard below, and the emitter copies the constant into it.
+            if (source_operand.kind == .vm_const) {
+                if (source_operand.value >= self.proto.vm_constant_count or
+                    self.materializedConstantTag((try self.snapshot.vmConstant(self.proto, source_operand.value)).kind) == null)
+                    return null;
+                constant_id = source_operand.value;
+            } else if (source_operand.kind != .vm_reg) {
+                return null;
+            }
+        } else {
+            // The helper reads the register, so the register must still hold the stored TValue.
+            if (barrier_source.kind != .vm_reg)
+                return null;
+            const owner = (try self.compilableOwnerBlock(cluster_start)) orelse return null;
+            if (!try self.hasPublishedTValue(owner, store_source, barrier_source.value, cluster_start + 4))
+                return null;
+        }
+        if (constant_id == null) {
+            if (barrier_source.value >= self.proto.max_stack_size)
+                return null;
+            source = try self.vmRegisterIndex(barrier_source);
+        }
     } else if (split_finish != null) {
         const store = try self.instruction(finish);
         if (store.operand_count != 3)
@@ -902,42 +973,27 @@ pub noinline fn tableInsertAppendPatternAt(self: anytype, cluster_start: u32) Er
             (try self.operand(readonly, 0)).value != length_pointer.value)
             return null;
         const failure = try self.operand(readonly, 1);
-        // A register value has a unique insert shape. The constant-number form still
-        // has to resolve the builtin so the stored value's register is known.
-        const identified = try self.guardFailureIsBuiltin(failure, "table", "insert");
-        if (number) {
-            if (!identified)
-                return null;
-            if (failure.kind == .block) {
-                const fallback_block = (try self.guardFailureBlock(failure)) orelse return null;
-                const call = try self.instruction(fallback_block.finish - 1);
-                const function_register = self.vmRegisterIndex(try self.operand(call, 0)) catch return null;
-                if ((self.intConstant(try self.operand(call, 1)) catch return null) != 2 or
-                    (self.intConstant(try self.operand(call, 2)) catch return null) != 0)
-                    return null;
-                source = std.math.add(u32, function_register, 2) catch return null;
-            } else {
-                if (failure.value < 2)
-                    return null;
-                const fast_pc = failure.value - 2;
-                const fast_word = try self.snapshot.bytecodeWord(self.proto, fast_pc);
-                if (@as(u8, @truncate(fast_word)) != lop_fastcall2k or
-                    ((fast_word >> 8) & 0xff) != 52 or ((fast_word >> 16) & 0xff) != table_register)
-                    return null;
-                const call_pc = std.math.add(u32, fast_pc, ((fast_word >> 24) & 0xff) + 1) catch return null;
-                if (call_pc >= self.proto.code_count)
-                    return null;
-                const call_word = try self.snapshot.bytecodeWord(self.proto, call_pc);
-                if (@as(u8, @truncate(call_word)) != lop_call or ((call_word >> 16) & 0xff) != 3)
-                    return null;
-                source = ((call_word >> 8) & 0xff) + 2;
-            }
-            if (source >= self.proto.max_stack_size)
-                return null;
-        }
+        // A register value has a unique insert shape. The constant forms still
+        // have to resolve the builtin so the stored value's register is known.
+        if (number or constant_id != null)
+            source = (try insertArgumentRegister(self, failure, table_register)) orelse return null;
     } else if (number) {
         source = (try fallbackConstantRegister(self, constant_number orelse return null)) orelse
             return null;
+    } else if (constant_id != null) {
+        // A fresh table needs no CHECK_READONLY. The call's CHECK_SAFE_ENV guard still names the
+        // builtin, and the killed guards between it and the append are NOPs.
+        const safe_env_commands = [_]snapshot_v1.IrCommand{ .check_safe_env, .nop, .nop, .nop, .nop };
+        if (cluster_start < safe_env_commands.len)
+            return null;
+        const guard_id = cluster_start - @as(u32, @intCast(safe_env_commands.len));
+        if (!try self.commandRangeMatches(guard_id, &safe_env_commands))
+            return null;
+        self.requireSingleCompilableBlockRange(guard_id, finish) catch return null;
+        const guard = try self.instruction(guard_id);
+        if (guard.operand_count != 1)
+            return null;
+        source = (try insertArgumentRegister(self, try self.operand(guard, 0), table_register)) orelse return null;
     }
     return .{
         .start = start,
@@ -945,6 +1001,7 @@ pub noinline fn tableInsertAppendPatternAt(self: anytype, cluster_start: u32) Er
         .table = table_register,
         .source = source,
         .constant_number = constant_number,
+        .constant_id = constant_id,
     };
 }
 pub noinline fn emitTableInsertAppend(self: anytype, pattern: TableInsertAppendPattern) Error!void {
@@ -956,6 +1013,9 @@ pub noinline fn emitTableInsertAppend(self: anytype, pattern: TableInsertAppendP
         try self.body.i32Const(self.allocator, lua_tag_number);
         try self.body.i32Store(self.allocator, 2, pattern.source * tvalue_size + tvalue_tag_offset);
     }
+    // LOP_LOADK semantics: publish the Proto.k value in the argument register the helper reads.
+    if (pattern.constant_id) |constant_id|
+        try emitConstantLoadValue(self, pattern.source, constant_id);
     try self.body.localGet(self.allocator, 0);
     try self.body.i32Const(self.allocator, @intCast(pattern.table));
     try self.body.i32Const(self.allocator, @intCast(pattern.source));

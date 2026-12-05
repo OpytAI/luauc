@@ -5,9 +5,9 @@
   "luau_pin_digest": "e51ead5f541633693d548057e0431927f3036c13b185fdb37fbc3f5a261e6676",
   "frontend_contract_digest": "738b75004fc1f80ff891fd883ae70eac3d657c9c0162099646926e33ebabd44c",
   "input_sha256": {
-    "profile": "6429fd52d4d663d7994f50ba5b30492c557186c7b11806deae3891f5e2dfb59a",
+    "profile": "44eb1a2106cb21d660890a7696927e8272791d46e743c0f3f18c4bcbc23f2e77",
     "policy": "0ef5bf8353a1393734fe0b387f76f6758e70073079c270d15a3cc61bdfdebf47",
-    "pack": "8aab9b5144e4060c76aa328c09f772553a40c6dff06b1d06f881fbaefc1b0e63"
+    "pack": "e58c40724a65c332066c28ee65a775072aa8c049cb826d6cc24d4259691ab591"
   },
   "profile_id": "embed-v1",
   "feature_mask": 0,
@@ -19,7 +19,7 @@
     "luau_pin_sha256": "e51ead5f541633693d548057e0431927f3036c13b185fdb37fbc3f5a261e6676",
     "runtime_abi_sha256": "e9e35c4c61491d52fd479b2dc258ff9f6a998cf1a78dc3fc3bd9ea111d68395d",
     "object_contract_sha256": "34ddc1d7c5f42804c6305ddf46ed079519f593648a62d2b32abfb3591b7b8f7e",
-    "pack_build_sha256": "dbc5b67c45f95585eeaec0222ad614a78b068c3a81db07511986a321966354d6",
+    "pack_build_sha256": "44e92d8f63f22a1d92aa45a8a60a412cf55df64df9b4469435d1acf71d1e7606",
     "license_inventory_sha256": "8e10cbc659c50024a618103c11c0cb992721a2bc945af296f845375100d25b60"
   },
   "host_imports": [
@@ -407,5 +407,5 @@
       }
     ]
   },
-  "canonical_hash": "f78c55d8f73529c36266428d2c6ef53db91eed9a17bc869775c99ee93fe7d343"
+  "canonical_hash": "6ae14042a52c6c85538af6fc601d32362ddf3d8a16daa2f0659c1a768816cfd8"
 }

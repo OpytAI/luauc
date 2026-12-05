@@ -5,8 +5,8 @@
   "luau_pin_digest": "e51ead5f541633693d548057e0431927f3036c13b185fdb37fbc3f5a261e6676",
   "frontend_contract_digest": "738b75004fc1f80ff891fd883ae70eac3d657c9c0162099646926e33ebabd44c",
   "input_sha256": {
-    "luauc.wasm": "94958672f7675802170f7668cd008661eb6c45da63781cee850b7e4fa863dd8d",
-    "embed_v1.pack.wasm": "8aab9b5144e4060c76aa328c09f772553a40c6dff06b1d06f881fbaefc1b0e63",
+    "luauc.wasm": "0836edac714c9051cab6ea34045d347b03aed127e6b5eefe4447f68d5bef4782",
+    "embed_v1.pack.wasm": "e58c40724a65c332066c28ee65a775072aa8c049cb826d6cc24d4259691ab591",
     "scalar_fixture.wasm": "6e00883b456dd2bab76d4890ba2be68632b75e13dd35b8ba3a2a974e7ced9a46"
   },
   "gates": [
@@ -18,8 +18,8 @@
   "artifacts": [
     {
       "label": "luauc.wasm",
-      "sha256": "94958672f7675802170f7668cd008661eb6c45da63781cee850b7e4fa863dd8d",
-      "size": 2174574,
+      "sha256": "0836edac714c9051cab6ea34045d347b03aed127e6b5eefe4447f68d5bef4782",
+      "size": 2177376,
       "imports": [],
       "exports": [
         "luauc_v1_alloc",
@@ -31,7 +31,7 @@
         "luauc_v1_result_free",
         "memory"
       ],
-      "function_count": 3785,
+      "function_count": 3789,
       "memory_min": 1024,
       "helpers": [],
       "features": [
@@ -45,7 +45,7 @@
     },
     {
       "label": "embed_v1.pack.wasm",
-      "sha256": "8aab9b5144e4060c76aa328c09f772553a40c6dff06b1d06f881fbaefc1b0e63",
+      "sha256": "e58c40724a65c332066c28ee65a775072aa8c049cb826d6cc24d4259691ab591",
       "size": 268617,
       "imports": [
         "luauc_embed_v1.protected_call",
@@ -188,5 +188,5 @@
       ]
     }
   ],
-  "canonical_hash": "2f4df340efdcf7bd72cda965661d6fababd00bc43bc4ab473f98edceed3af9bc"
+  "canonical_hash": "a2c271f12c7ea6091f3e94d0fcbeead0d243addf603ba0c9c4c3edb2d6c828c7"
 }

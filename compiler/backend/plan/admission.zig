@@ -331,7 +331,7 @@ pub noinline fn supportsGenericIterationFallback(self: anytype, block: snapshot_
 
 pub noinline fn supportsSpecializedIpairsFallback(self: anytype, block: snapshot_v1.IrBlock) Error!bool {
     const fallback = (try self.genericIterationFallbackPattern(block)) orelse return false;
-    if (fallback.aux != 0x8000_0002)
+    if ((fallback.aux & 0x8000_0000) == 0)
         return false;
     const resolved_fallback = self.plan.instructionBlock(block.start) orelse return Error.UnsupportedControlFlow;
     const fallback_block = try self.snapshot.irBlock(self.function, resolved_fallback);

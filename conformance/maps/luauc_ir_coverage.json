@@ -2,7 +2,7 @@
   "schema_version": 2,
   "generator_version": "luauc-ir-ledger-v2",
   "pin": "luau-0.725+luauc-patches",
-  "compiler_build_digest": "728e781ca1abb7989a3767659e8b9ebf3f97b8a7ee1ea58aff0cfe8ec2381700",
+  "compiler_build_digest": "cac202306b27450a6774616307d577a6ba3d3f1da3094c96d541c5822a096e5b",
   "luau_pin_digest": "e51ead5f541633693d548057e0431927f3036c13b185fdb37fbc3f5a261e6676",
   "frontend_contract_digest": "738b75004fc1f80ff891fd883ae70eac3d657c9c0162099646926e33ebabd44c",
   "input_sha256": "765f9188e07a3886c29b5bb146241286d1f95c801a8907aa03147df524e7c399",
@@ -15023,5 +15023,5 @@
       "status": "admitted"
     }
   ],
-  "canonical_hash": "c172d5e3f1c76e4a3464ef77166c4887efca041b24a75b6a7fbf119c4c03d925"
+  "canonical_hash": "d91787faef2f28ee2419503dc1cc88c548a115a6c10cadb1a6102dab10ab01fc"
 }

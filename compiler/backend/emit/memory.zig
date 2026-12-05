@@ -1136,7 +1136,8 @@ pub fn genericIterationAux(self: anytype, operand_value: snapshot_v1.IrOperand) 
     if (encoded & 0x7fff_ff00 != 0)
         return Error.InvalidOperandType;
     const count = encoded & 0xff;
-    if (count == 0 or (encoded & 0x8000_0000 != 0 and count != 2))
+    // The ipairs bit covers `for k in` and `for k, v in`. Both reserve two variable registers.
+    if (count == 0 or (encoded & 0x8000_0000 != 0 and count > 2))
         return Error.InvalidOperandType;
     return encoded;
 }

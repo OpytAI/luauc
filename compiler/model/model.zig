@@ -439,6 +439,8 @@ pub const TableInsertAppendPattern = struct {
     table: u32,
     source: u32,
     constant_number: ?f64 = null,
+    // Proto.k index of a LOADK argument. The emitter copies it into `source` first.
+    constant_id: ?u32 = null,
 };
 
 pub const PlainTableNamecallPattern = struct {
@@ -921,6 +923,26 @@ fn blockContainingInstruction(
     return null;
 }
 
+/// LOAD_TVALUE K; STORE_TVALUE %setnum, %load; BARRIER_TABLE_FORWARD %t, K, tag.
+/// This is the table.insert(t, k) append tail after constant propagation reads the argument
+/// from Proto.k. The append lowering copies K into the argument register.
+fn isConstantInsertAppendLoad(
+    snapshot: snapshot_v1.Snapshot,
+    function: snapshot_v1.IrFunction,
+    load_id: u32,
+    source: snapshot_v1.IrOperand,
+) Error!bool {
+    const store = try snapshot.irInstruction(function, load_id + 1);
+    const barrier = try snapshot.irInstruction(function, load_id + 2);
+    if (store.command != .store_tvalue or store.operand_count != 2 or
+        barrier.command != abi.ir_cmd_barrier_table_forward or barrier.operand_count != 3)
+        return false;
+    const stored = try snapshot.irOperand(store, 1);
+    const barrier_source = try snapshot.irOperand(barrier, 1);
+    return stored.kind == .instruction and stored.value == load_id and
+        barrier_source.kind == source.kind and barrier_source.value == source.value;
+}
+
 fn hostModuleListed(modules: []const []const u8, name: []const u8) bool {
     var low: usize = 0;
     var high = modules.len;
@@ -1243,6 +1265,12 @@ pub fn scanImportNeedsFor(
                             if (stored.kind == .instruction and stored.value == instruction_id)
                                 needs.load_constant = true;
                         }
+                    } else if (instruction_value.operand_count == 1 and source.kind == .vm_const and
+                        source.value < proto.vm_constant_count and instruction_id + 2 < function.instruction_count and
+                        try isConstantInsertAppendLoad(snapshot, function, instruction_id, source))
+                    {
+                        // table.insert(t, k) copies the Proto.k argument into its register.
+                        needs.load_constant = true;
                     } else if (instruction_value.operand_count == 1 and source.kind == .vm_const and
                         source.value < proto.vm_constant_count and instruction_id + 2 < function.instruction_count)
                     {

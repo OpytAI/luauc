@@ -360,7 +360,7 @@ pub noinline fn specializedIpairsPattern(self: anytype, block: snapshot_v1.IrBlo
         return null;
     const fallback_block = try self.snapshot.irBlock(self.function, fallback_target.value);
     var fallback = (try self.genericIterationFallbackPattern(fallback_block)) orelse return null;
-    if (fallback.aux != 0x8000_0002)
+    if ((fallback.aux & 0x8000_0000) == 0)
         return null;
     const base = self.vmRegisterIndex(try self.operand(load_tag, 0)) catch return null;
     if (base != fallback.base)
@@ -415,10 +415,10 @@ pub noinline fn emitGeneralForgLoopFallback(
 pub noinline fn emitGenericIterationCall(self: anytype, pattern: GenericIterationPattern) Error!void {
     if (self.interrupt_helper != null)
         return emitForgLoopHelper(self, pattern);
-    // ipairs (aux 0x80000002) stops at the first hole. The array step is a few loads.
+    // ipairs (aux bit 31, one or two variables) stops at the first hole. The array step is a few loads.
     // Every other proved builtin cursor walks the array, skipping holes, then the live hash nodes.
     // A cursor that fails the same tag proof still enters the pinned helper.
-    if (pattern.aux == 0x8000_0002) {
+    if ((pattern.aux & 0x8000_0000) != 0) {
         try emitIpairsIteratorOk(self, pattern.base);
         try self.body.ifVoid(self.allocator);
         try emitIpairsArrayStep(self, pattern);
