@@ -3,10 +3,10 @@
   "generator_version": "luauc-wasm-features-v1",
   "pin": "luau-0.725+luauc-patches",
   "luau_pin_digest": "e51ead5f541633693d548057e0431927f3036c13b185fdb37fbc3f5a261e6676",
-  "frontend_contract_digest": "0f8b05aedc5c9be4809650846071b86f4c2b964e0a6620a029a03709df7d6826",
+  "frontend_contract_digest": "d13887c9bb6050f134100b8201b280f1ca16212b0b0a40c4444ec49fb8f5dd02",
   "input_sha256": {
-    "compiler": "88ed22c0a779d14b957deebc07854190825fb012ac7747a2bd833ea1227bf1bb",
-    "pack": "4b2221906ee48289606cb3f44365acdbcd1c6762d1a9575aec853981d5ea213b",
+    "compiler": "3679658a074b490a2156fe5ff362ccf588bb83d0650ce46a7ce7ee7899405949",
+    "pack": "188ce8bcdd4a6d9ddf62d6761183784581f05865454c020cf14f3e7d9826bcee",
     "corpus": "6e00883b456dd2bab76d4890ba2be68632b75e13dd35b8ba3a2a974e7ced9a46"
   },
   "permitted": [
@@ -35,7 +35,7 @@
   "artifacts": [
     {
       "label": "luauc.wasm",
-      "sha256": "88ed22c0a779d14b957deebc07854190825fb012ac7747a2bd833ea1227bf1bb",
+      "sha256": "3679658a074b490a2156fe5ff362ccf588bb83d0650ce46a7ce7ee7899405949",
       "export_names": [
         "luauc_v1_alloc",
         "luauc_v1_compile",
@@ -47,7 +47,7 @@
         "memory"
       ],
       "import_names": [],
-      "function_count": 3796,
+      "function_count": 3827,
       "memory_min": 1024,
       "features": [
         "bulk-memory",
@@ -61,7 +61,7 @@
     },
     {
       "label": "embed_v1.pack.wasm",
-      "sha256": "4b2221906ee48289606cb3f44365acdbcd1c6762d1a9575aec853981d5ea213b",
+      "sha256": "188ce8bcdd4a6d9ddf62d6761183784581f05865454c020cf14f3e7d9826bcee",
       "export_names": [
         "__stack_pointer",
         "_start",
@@ -170,7 +170,7 @@
         "luauc_embed_v1.protected_call",
         "luauc_embed_v1.set_throw"
       ],
-      "function_count": 1047,
+      "function_count": 1061,
       "memory_min": 1024,
       "features": [
         "bulk-memory",
@@ -200,5 +200,5 @@
       "forbidden_present": []
     }
   ],
-  "canonical_hash": "38eb1404fe1f6140f35c99d233711cb77d6c15587f1f7d20c9de4c0355bbb611"
+  "canonical_hash": "47e86b4acbe5487ae11c9ad40eb6076a37a923b85132593d87a81413fd55743c"
 }

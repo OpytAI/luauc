@@ -39,7 +39,7 @@ const compilerModule = new WebAssembly.Module(compilerBytes);
 if (WebAssembly.Module.imports(compilerModule).length !== 0) throw new Error("luauc.wasm is not zero-import");
 const api = new WebAssembly.Instance(compilerModule, {}).exports;
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest();
-const frontendContract = Buffer.from("0f8b05aedc5c9be4809650846071b86f4c2b964e0a6620a029a03709df7d6826", "hex");
+const frontendContract = Buffer.from("d13887c9bb6050f134100b8201b280f1ca16212b0b0a40c4444ec49fb8f5dd02", "hex");
 
 function allocation(bytesOrSize) {
   const size = typeof bytesOrSize === "number" ? bytesOrSize : bytesOrSize.length;

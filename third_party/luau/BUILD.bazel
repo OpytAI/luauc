@@ -33,6 +33,7 @@ exports_files([
     "patches/0025-aot-literal-key-templates.patch",
     "patches/0026-closed-table-field-liveness.patch",
     "patches/0027-parser-fatal-unwind.patch",
+    "patches/0028-runtime-operand-names.patch",
 ])
 
 js_library(
@@ -67,6 +68,7 @@ js_library(
         "patches/0025-aot-literal-key-templates.patch",
         "patches/0026-closed-table-field-liveness.patch",
         "patches/0027-parser-fatal-unwind.patch",
+        "patches/0028-runtime-operand-names.patch",
     ],
     visibility = ["//visibility:public"],
 )

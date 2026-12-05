@@ -6,7 +6,7 @@ import { join } from "node:path";
 if (!process.env.RUNFILES_DIR) throw new Error("RUNFILES_DIR is not set");
 const runfile = (value) => value.startsWith("/") ? value : join(process.env.RUNFILES_DIR, value);
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest();
-const frontendContract = Buffer.from("0f8b05aedc5c9be4809650846071b86f4c2b964e0a6620a029a03709df7d6826", "hex");
+const frontendContract = Buffer.from("d13887c9bb6050f134100b8201b280f1ca16212b0b0a40c4444ec49fb8f5dd02", "hex");
 const source = "return function(value, text) return value * 3 + 1, text .. ':' .. value end";
 const maxRequestBytes = 16 * 1024 * 1024;
 
@@ -153,8 +153,9 @@ if (limited.next !== stdout.length) throw new Error("port wrote trailing bytes")
 const oversized = Buffer.alloc(4);
 oversized.writeUInt32LE(maxRequestBytes + 1);
 const rejected = readFrame(runPort(oversized), 0);
-const rejectedLength = 8 + Buffer.byteLength("InvalidArgument") + 4;
-if (rejected.status !== 1 || rejected.diagnostic !== "InvalidArgument" || rejected.artifact.length !== 0 || rejected.next !== rejectedLength)
+const rejectedDiagnostic = "the request frame is empty, cut short, or larger than the port accepts [InvalidArgument]";
+const rejectedLength = 8 + Buffer.byteLength(rejectedDiagnostic) + 4;
+if (rejected.status !== 1 || rejected.diagnostic !== rejectedDiagnostic || rejected.artifact.length !== 0 || rejected.next !== rejectedLength)
   throw new Error(`oversized frame was compiled: ${rejected.status}/${rejected.diagnostic}/${rejected.artifact.length}/${rejected.next}`);
 
 console.log(`compiler port matched wasm (${wasmArtifact.length} bytes) and rejected the resource ceiling`);

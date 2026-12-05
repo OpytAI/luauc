@@ -10,7 +10,17 @@ function hexBytes(hex) {
 }
 
 // Must match compiler/ir/frontend_identity_v1.zig frontend_contract_sha256.
-const FRONTEND_CONTRACT = hexBytes("0f8b05aedc5c9be4809650846071b86f4c2b964e0a6620a029a03709df7d6826");
+// Compiler status codes (compiler/compiler_host.zig) as stage names for error messages.
+const COMPILE_STAGES = Object.freeze({
+  1: "request",
+  2: "request",
+  3: "parse",
+  4: "lower",
+  5: "link",
+  6: "limit",
+  7: "context",
+});
+const FRONTEND_CONTRACT = hexBytes("d13887c9bb6050f134100b8201b280f1ca16212b0b0a40c4444ec49fb8f5dd02");
 
 function bytes(value) {
   if (typeof value === "string") return encoder.encode(value);
@@ -256,8 +266,15 @@ export async function compilePackage(compilerBytes, profileBytes, packBytes, mod
       const diagnostic = diagnosticPointer && diagnosticSize
         ? decoder.decode(new Uint8Array(api.memory.buffer, diagnosticPointer, diagnosticSize))
         : "";
-      if (compileStatus || view.getUint32(16, true))
-        throw new Error(`compile failed with ${compileStatus}/${view.getUint32(16, true)}: ${diagnostic}`);
+      if (compileStatus || view.getUint32(16, true)) {
+        // The message names the stage. The numeric status stays on the error object.
+        const status = compileStatus || view.getUint32(16, true);
+        const error = new Error(`compile failed (${COMPILE_STAGES[status] ?? `status ${status}`}): ${diagnostic || "the compiler gave no diagnostic"}`);
+        error.status = status;
+        error.stage = COMPILE_STAGES[status] ?? null;
+        error.diagnostic = diagnostic;
+        throw error;
+      }
       const dataPointer = view.getUint32(0, true);
       const dataSize = view.getUint32(4, true);
       const artifact = copyBytes(new Uint8Array(api.memory.buffer, dataPointer, dataSize));

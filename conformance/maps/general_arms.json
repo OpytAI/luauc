@@ -1,6 +1,6 @@
 {
   "generator_version": "luauc-general-arms-v1",
-  "dispatch_sha256": "dc96c9055282fe1000f7cd345e790a50af6cc040ae8d8a989d80a3759c916019",
+  "dispatch_sha256": "b92e987f8bb485c8cd8b4d77730f6e946df40b9ee562b6ffd4cbac491e235dcd",
   "commands": {
     "NOP": false,
     "LOAD_TAG": true,

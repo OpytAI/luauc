@@ -48,6 +48,9 @@ pub const Error = error{
     IndexOutOfBounds,
 };
 
+/// Upper bound for a Luau bytecode function id. It bounds tables that are indexed by that id.
+pub const max_bytecode_functions: u32 = 1 << 20;
+
 pub const ExpectedIdentity = struct {
     luau_pin: ?[32]u8 = null,
     patchset: ?[32]u8 = null,
@@ -62,8 +65,8 @@ pub const production_identity = ExpectedIdentity{
         0xf3, 0x03, 0x6c, 0x13, 0xb1, 0x85, 0xfd, 0xb3, 0x7f, 0xbc, 0x3f, 0x5a, 0x26, 0x1e, 0x66, 0x76,
     },
     .patchset = .{
-        0x79, 0x7f, 0x88, 0xb7, 0xe7, 0xe7, 0x12, 0x5f, 0xb5, 0xf5, 0xc7, 0xcc, 0xe7, 0xaf, 0x7e, 0x37,
-        0x0a, 0xbd, 0x43, 0x17, 0xe4, 0xe2, 0x15, 0x3d, 0xf8, 0x81, 0x60, 0x32, 0xce, 0xa3, 0xa8, 0x6b,
+        0x3d, 0x88, 0x17, 0x95, 0xa7, 0x7a, 0xf6, 0xa2, 0xf3, 0x8b, 0xb8, 0x66, 0xe3, 0x9d, 0xdb, 0xad,
+        0x27, 0x5d, 0x34, 0x9a, 0xc7, 0xff, 0x25, 0xf6, 0xcb, 0x7b, 0xf6, 0xa1, 0xa9, 0xb7, 0x3b, 0x81,
     },
     .frontend_build = identity_v1.frontend_contract_sha256,
     .ir_enum = .{
@@ -391,6 +394,12 @@ pub const Proto = struct {
     is_vararg: bool,
     max_stack_size: u8,
     line_gap_log2: u8,
+    source_string_id: u32,
+    debugname_string_id: u32,
+    upvalue_name_start: u32,
+    upvalue_name_count: u32,
+    local_start: u32,
+    local_count: u32,
     code_start: u32,
     code_count: u32,
     vm_constant_start: u32,
@@ -401,6 +410,13 @@ pub const Proto = struct {
     lineinfo_count: u32,
     absline_start: u32,
     absline_count: u32,
+};
+
+pub const LocalVariable = struct {
+    name_string_id: u32,
+    start_pc: u32,
+    end_pc: u32,
+    register: u8,
 };
 
 pub const VmConstant = struct {
@@ -535,6 +551,12 @@ pub const Snapshot = struct {
             .is_vararg = item[31] != 0,
             .max_stack_size = item[32],
             .line_gap_log2 = item[33],
+            .source_string_id = readU32(item, 8),
+            .debugname_string_id = readU32(item, 12),
+            .upvalue_name_start = readU32(item, 60),
+            .upvalue_name_count = readU32(item, 64),
+            .local_start = readU32(item, 68),
+            .local_count = readU32(item, 72),
             .code_start = readU32(item, 36),
             .code_count = readU32(item, 40),
             .vm_constant_start = readU32(item, 44),
@@ -546,6 +568,44 @@ pub const Snapshot = struct {
             .absline_start = readU32(item, 92),
             .absline_count = readU32(item, 96),
         };
+    }
+
+    /// The debug name of the function, or null for an anonymous function or the main chunk.
+    pub fn protoDebugName(self: *const Snapshot, proto_value: Proto) Error!?[]const u8 {
+        if (proto_value.debugname_string_id == no_id)
+            return null;
+        const name = try self.string(proto_value.debugname_string_id);
+        return if (name.len == 0) null else name;
+    }
+
+    /// The chunk name of the function without the leading '@' or '=', for example "main.luau".
+    pub fn protoSourceName(self: *const Snapshot, proto_value: Proto) Error!?[]const u8 {
+        if (proto_value.source_string_id == no_id)
+            return null;
+        const name = try self.string(proto_value.source_string_id);
+        if (name.len == 0)
+            return null;
+        return if (name[0] == '@' or name[0] == '=') name[1..] else name;
+    }
+
+    pub fn protoLocal(self: *const Snapshot, proto_value: Proto, index: u32) Error!LocalVariable {
+        if (index >= proto_value.local_count)
+            return Error.IndexOutOfBounds;
+        const records = try self.requireSection(.locals);
+        const item = recordBytes(self.bytes, records, proto_value.local_start + index);
+        return .{
+            .name_string_id = readU32(item, 0),
+            .start_pc = readU32(item, 4),
+            .end_pc = readU32(item, 8),
+            .register = item[12],
+        };
+    }
+
+    pub fn protoUpvalueNameId(self: *const Snapshot, proto_value: Proto, index: u32) Error!u32 {
+        if (index >= proto_value.upvalue_name_count)
+            return Error.IndexOutOfBounds;
+        const records = try self.requireSection(.upvalue_names);
+        return readU32(recordBytes(self.bytes, records, proto_value.upvalue_name_start + index), 0);
     }
 
     pub fn bytecodeWord(self: *const Snapshot, proto_value: Proto, pc: u32) Error!u32 {
@@ -637,6 +697,49 @@ pub const Snapshot = struct {
             .constant_start = readU32(item, 40),
             .constant_count = readU32(item, 44),
         };
+    }
+
+    /// The source line of an IR instruction, or 0 when it is unknown. Diagnostics use it.
+    /// The bytecode mapping gives the first IR instruction of each bytecode instruction. The
+    /// answer is the bytecode instruction that starts last at or before `instruction_id` inside
+    /// the same block. A block without a mapped instruction (a fallback) uses its start pc.
+    pub fn instructionSourceLine(self: *const Snapshot, function: IrFunction, instruction_id: u32) u32 {
+        const proto_value = self.proto(function.proto_id) catch return 0;
+        var block_start: u32 = 0;
+        var block_pc: u32 = no_id;
+        var block_id: u32 = 0;
+        while (block_id < function.block_count) : (block_id += 1) {
+            const block = self.irBlock(function, block_id) catch return 0;
+            if (block.isEmpty() or instruction_id < block.start or instruction_id > block.finish)
+                continue;
+            block_start = block.start;
+            block_pc = block.start_pc;
+            break;
+        }
+        var best_pc: u32 = block_pc;
+        var best_instruction: ?u32 = null;
+        const records = self.section(.bc_mapping) orelse return 0;
+        const functions = self.section(.ir_functions) orelse return 0;
+        if (function.id >= functions.count)
+            return 0;
+        const function_record = recordBytes(self.bytes, functions, function.id);
+        const mapping_start = readU32(function_record, 48);
+        const mapping_count = readU32(function_record, 52);
+        var pc: u32 = 0;
+        while (pc < mapping_count and pc < proto_value.code_count) : (pc += 1) {
+            if (mapping_start + pc >= records.count)
+                break;
+            const mapped = readU32(recordBytes(self.bytes, records, mapping_start + pc), 0);
+            if (mapped == no_id or mapped < block_start or mapped > instruction_id)
+                continue;
+            if (best_instruction == null or mapped >= best_instruction.?) {
+                best_instruction = mapped;
+                best_pc = pc;
+            }
+        }
+        if (best_pc == no_id or best_pc >= proto_value.code_count)
+            return 0;
+        return self.sourceLine(proto_value, best_pc) catch 0;
     }
 
     pub fn irBlock(self: *const Snapshot, function: IrFunction, id: u32) Error!IrBlock {
@@ -821,8 +924,10 @@ pub fn validateModel(snapshot: Snapshot) Error!void {
         const proto = recordBytes(snapshot.bytes, protos, index);
         const bytecode_id = readU32(proto, 20);
         const fun_id = readU32(proto, 24);
+        // Bytecode ids are unique but not dense. Luau gives an id to a function in dead code
+        // (after an always-taken return), and the closed proto graph omits that function.
         if (readU32(proto, 0) != index or readU32(proto, 116) != index or
-            bytecode_id >= protos.count or fun_id != bytecode_id + 1)
+            bytecode_id >= max_bytecode_functions or fun_id != bytecode_id + 1)
             return Error.InvalidProto;
         if (!allZero(proto[34..36]) or !allZero(proto[120..128]))
             return Error.ReservedNotZero;

@@ -53,6 +53,7 @@ const contractInputs = [
   "third_party/luau/patches/0025-aot-literal-key-templates.patch",
   "third_party/luau/patches/0026-closed-table-field-liveness.patch",
   "third_party/luau/patches/0027-parser-fatal-unwind.patch",
+  "third_party/luau/patches/0028-runtime-operand-names.patch",
 ].sort();
 
 function frontendContractDigest() {
@@ -427,6 +428,31 @@ for (const [label, text, expected] of [
 const afterFatal = compile(source, "@frontend/closed-graph.luau");
 if (afterFatal.status !== 0 || !afterFatal.snapshot.equals(first.snapshot))
   throw new Error(`frontend changed after a fatal parse error: ${afterFatal.status}: ${afterFatal.diagnostic}`);
+
+// A function in code after an always-taken return. Luau compiles the dead function and gives it a
+// bytecode id, but the live proto graph does not reference it. The snapshot then has bytecode ids
+// that are not dense. It must still validate.
+for (const [label, text] of [
+  ["do", "return function(n, text)\n    do return 0, text end local function f() end f() return 1, text\nend\n"],
+  ["const if", "return function(n, text)\n    local h = 10 if h <= 24 then return 0, text end local function f() end f() return 1, text\nend\n"],
+  ["inner if", "return function(n, text)\n    local h = 10 if h <= 24 then return 0, text end if text == \"yes\" then local function f() end f() end return 1, text\nend\n"],
+  ["uncalled", "return function(n, text)\n    local h = 10 if h <= 24 then return 0, text end local function f() end return 1, text\nend\n"],
+  ["dynamic", "return function(n, text)\n    if n <= 24 then return 0, text end local function f() end f() return 1, text\nend\n"],
+  ["dead nested", "return function(n, text)\n    do return 0, text end local function f() local function g() return 2 end return g() end return f(), text\nend\n"],
+  ["dead closure upval", "return function(n, text)\n    local k = 5 do return k, text end local function f() return k end return f(), text\nend\n"],
+  ["while true", "return function(n, text)\n    while true do return 3, text end local function f() end f() return 1, text\nend\n"],
+  ["dead then live fn", "return function(n, text)\n    local function live() return 4 end do return live(), text end local function f() end f() return 1, text\nend\n"],
+  ["live after", "return function(n, text)\n    local function g() return 9 end if false then local function f() return 1 end return f(), text end return g(), text\nend\n"],
+  ["dead calls live", "return function(n, text)\n    local function g() return 9 end local r = g() do return r, text end local function f() return g() end return f(), text\nend\n"],
+  ["error dead", "return function(n, text)\n    do return 2, text end local function f() error(\"x\") end f() return 1, text\nend\n"],
+  ["method dead", "return function(n, text)\n    local o = {} function o.m() return 5 end do return o.m(), text end function o.dead() return 6 end return o.dead(), text\nend\n"],
+  ["many dead", "return function(n, text)\n    if true then return 7, text end local function a() end local function b() a() end local function c() b() end c() return 1, text\nend\n"],
+  ["feedback call", "return function(n, text)\n    local function id(x) return x end local s = 0 for i = 1, 5 do s = s + id(i) end do return s, text end local function f() end f() return 1, text\nend\n"],
+]) {
+  const dead = compile(text, `@frontend/dead-${label.replaceAll(" ", "-")}.luau`);
+  if (dead.status !== 0 || dead.validation !== 0 || dead.snapshot.length === 0)
+    throw new Error(`${label}: dead function after return was rejected: ${dead.status}/${dead.validation}: ${dead.diagnostic}`);
+}
 
 const closedFields = `
 local methods = {

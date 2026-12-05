@@ -76,7 +76,12 @@ pub noinline fn emitInstruction(self: anytype, instruction_id: u32, block_kind: 
     } else |_| {}
     const result = emitInstructionInner(self, instruction_id, block_kind) catch |err| {
         const failed = self.instruction(instruction_id) catch return err;
-        diagnostics.recordInstruction(@errorName(err), instruction_id, @intFromEnum(failed.command));
+        diagnostics.recordInstruction(
+            @errorName(err),
+            instruction_id,
+            @intFromEnum(failed.command),
+            self.snapshot.instructionSourceLine(self.function, instruction_id),
+        );
         return err;
     };
     if (self.plan.clusterAt(instruction_id) == null) {
@@ -550,7 +555,12 @@ pub noinline fn emitInstructionRange(self: anytype, start: u32, finish: u32, blo
     var progress = start;
     return emitInstructionRangeInner(self, start, finish, block, &progress) catch |err| {
         const failed = self.instruction(progress) catch return err;
-        diagnostics.recordInstruction(@errorName(err), progress, @intFromEnum(failed.command));
+        diagnostics.recordInstruction(
+            @errorName(err),
+            progress,
+            @intFromEnum(failed.command),
+            self.snapshot.instructionSourceLine(self.function, progress),
+        );
         return err;
     };
 }

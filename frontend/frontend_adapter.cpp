@@ -234,8 +234,8 @@ constexpr uint8_t kLuauPinSha256[32] = {
 };
 
 constexpr uint8_t kPatchsetSha256[32] = {
-    0x79, 0x7f, 0x88, 0xb7, 0xe7, 0xe7, 0x12, 0x5f, 0xb5, 0xf5, 0xc7, 0xcc, 0xe7, 0xaf, 0x7e, 0x37,
-    0x0a, 0xbd, 0x43, 0x17, 0xe4, 0xe2, 0x15, 0x3d, 0xf8, 0x81, 0x60, 0x32, 0xce, 0xa3, 0xa8, 0x6b,
+    0x3d, 0x88, 0x17, 0x95, 0xa7, 0x7a, 0xf6, 0xa2, 0xf3, 0x8b, 0xb8, 0x66, 0xe3, 0x9d, 0xdb, 0xad,
+    0x27, 0x5d, 0x34, 0x9a, 0xc7, 0xff, 0x25, 0xf6, 0xcb, 0x7b, 0xf6, 0xa1, 0xa9, 0xb7, 0x3b, 0x81,
 };
 
 constexpr uint8_t kIrEnumSha256[32] = {
@@ -791,9 +791,20 @@ bool serializeProtoMetadata(const std::vector<ProtoRef> &protos, std::vector<Sec
 
         putU32(protoRecords.bytes, record + LUAUC_SNAPSHOT_V1_PROTO_LOCAL_START,
                recordCount(locals));
+        // The profile-guided inliner rewrites the bytecode of a caller and keeps the local
+        // variable ranges of the original code. Those ranges no longer match the new program
+        // counters, and the rewritten function has no line information either. Local names only
+        // serve run-time error messages, which are resolved per source line, so drop them there.
+        bool localsValid = proto->lineinfo != nullptr;
+        for (int index = 0; localsValid && index < proto->sizelocvars; ++index) {
+            const LocVar &local = proto->locvars[index];
+            localsValid = local.startpc >= 0 && local.startpc <= local.endpc &&
+                          local.endpc <= proto->sizecode && local.reg < proto->maxstacksize;
+        }
+        const int localCount = localsValid ? proto->sizelocvars : 0;
         putU32(protoRecords.bytes, record + LUAUC_SNAPSHOT_V1_PROTO_LOCAL_COUNT,
-               uint32_t(proto->sizelocvars));
-        for (int index = 0; index < proto->sizelocvars; ++index) {
+               uint32_t(localCount));
+        for (int index = 0; index < localCount; ++index) {
             const LocVar &local = proto->locvars[index];
             size_t localRecord = appendRecord(locals);
             putU32(locals.bytes, localRecord, strings.intern(local.varname));
@@ -1219,7 +1230,7 @@ bool compileSource(const uint8_t *source, size_t sourceSize, uint32_t coverageLe
     if (!rawBytecode || bytecodeSize == 0 || bytecodeSize > kMaxBytecodeBytes) {
         free(rawBytecode);
         setDiagnostic(result, LUAUC_SNAPSHOT_V1_COMPILE_ERROR,
-                      "luau_compile failed or exceeded bytecode limit");
+                      "Luau returned no bytecode, or the bytecode of this module is larger than the 64 MiB frontend limit");
         return false;
     }
     if (rawBytecode[0] == 0) {
@@ -1239,7 +1250,7 @@ uint32_t snapshotBytecode(const std::string &bytecode, const uint8_t *chunkName,
                           size_t chunkNameSize, LuaucFrontendSnapshotV1Result *result) {
     if (bytecode.empty() || bytecode.size() > kMaxBytecodeBytes) {
         setDiagnostic(result, LUAUC_SNAPSHOT_V1_COMPILE_ERROR,
-                      "compiled bytecode is empty or exceeds the frontend limit");
+                      "the bytecode of this module is empty or larger than the 64 MiB frontend limit");
         return result->status;
     }
 
@@ -1256,7 +1267,7 @@ uint32_t snapshotBytecode(const std::string &bytecode, const uint8_t *chunkName,
     if (loadStatus != 0) {
         const char *message = lua_tostring(state, -1);
         setDiagnostic(result, LUAUC_SNAPSHOT_V1_LOAD_ERROR,
-                      message ? message : "luau_load failed");
+                      message ? message : "the compiled bytecode of this module could not be loaded. This is a fault of luauc, not an error in the program");
         lua_close(state);
         return result->status;
     }
@@ -1271,7 +1282,7 @@ uint32_t snapshotBytecode(const std::string &bytecode, const uint8_t *chunkName,
     std::vector<ProtoRef> protos;
     if (!collectProtos(clvalue(loaded)->l.p, LUAUC_FRONTEND_SNAPSHOT_V1_NO_ID, protos)) {
         setDiagnostic(result, LUAUC_SNAPSHOT_V1_RESOURCE_LIMIT,
-                      "Proto graph is invalid or exceeds limit");
+                      "this module has more than 4096 functions, or its function graph is not valid");
         lua_close(state);
         return result->status;
     }
@@ -1396,7 +1407,7 @@ bool buildInlinedBytecode(const uint8_t *source, size_t sourceSize, uint32_t cov
         if (!function) {
             FFlag::LuauEmitCallFeedback.value = previousFeedback;
             setDiagnostic(result, LUAUC_SNAPSHOT_V1_INTERNAL_ERROR,
-                          "upstream bytecode graph parser rejected compiler output");
+                          "the profile-guided inliner could not read the compiled bytecode. This is a fault of luauc, not an error in the program");
             return false;
         }
         functions.push_back(std::move(*function));
@@ -1440,7 +1451,7 @@ bool buildInlinedBytecode(const uint8_t *source, size_t sourceSize, uint32_t cov
         if (Luau::Bytecode::toFunctionBytecode(rebuilt, function).empty()) {
             FFlag::LuauEmitCallFeedback.value = previousFeedback;
             setDiagnostic(result, LUAUC_SNAPSHOT_V1_INTERNAL_ERROR,
-                          "upstream bytecode graph serializer rejected transformed function");
+                          "the profile-guided inliner could not write the inlined function. This is a fault of luauc, not an error in the program");
             return false;
         }
     }

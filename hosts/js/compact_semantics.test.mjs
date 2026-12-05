@@ -448,3 +448,136 @@ for (const [label, source, expectedNumber, expectedText] of [
   assert.equal(result.number, expectedNumber, `${label}: ${JSON.stringify(result)}`);
   assert.equal(result.text, expectedText, `${label}: ${JSON.stringify(result)}`);
 }
+
+
+// table.insert(t, v) where v is a collectable value that the optimizer forwarded: a fresh table
+// (NEW_TABLE or DUP_TABLE) is stored with STORE_SPLIT_TVALUE and keeps its barrier, and an array
+// literal is reloaded with a known-tag LOAD_TVALUE. Each row is (input, text, number, text) from the
+// pinned Luau interpreter.
+for (const [label, source, expected] of [
+  ["literal", "return function(n, text)\n    local t = {} table.insert(t, {a = 1}) return #t, text\nend\n", [[1, "alpha", 1, "alpha"], [7, "beta", 1, "beta"], [-4, "gamma", 1, "gamma"]]],
+  ["local", "return function(n, text)\n    local t = {} local v = {a = 1} table.insert(t, v) return #t, text\nend\n", [[1, "alpha", 1, "alpha"], [7, "beta", 1, "beta"], [-4, "gamma", 1, "gamma"]]],
+  ["field", "return function(n, text)\n    local t = {} table.insert(t, {a = 1}) return t[1].a, text\nend\n", [[1, "alpha", 1, "alpha"], [7, "beta", 1, "beta"], [-4, "gamma", 1, "gamma"]]],
+  ["string", "return function(n, text)\n    local t = {} table.insert(t, \"x\") return #t, text\nend\n", [[1, "alpha", 1, "alpha"], [7, "beta", 1, "beta"], [-4, "gamma", 1, "gamma"]]],
+  ["index", "return function(n, text)\n    local t = {} t[#t + 1] = {a = 1} return #t, text\nend\n", [[1, "alpha", 1, "alpha"], [7, "beta", 1, "beta"], [-4, "gamma", 1, "gamma"]]],
+  ["loop", "return function(n, text)\n    local t = {} for i = 1, 3 do table.insert(t, {id = i, price = i * 2}) end return #t, tostring(t[3].price)\nend\n", [[1, "alpha", 3, "6"], [7, "beta", 3, "6"], [-4, "gamma", 3, "6"]]],
+  ["if", "return function(n, text)\n    local t = {} if text ~= \"\" then table.insert(t, {a = n}) end return #t, tostring(t[1].a)\nend\n", [[1, "alpha", 1, "1"], [7, "beta", 1, "7"], [-4, "gamma", 1, "-4"]]],
+  ["empty", "return function(n, text)\n    local t = {} table.insert(t, {}) table.insert(t, {1, 2}) return #t, tostring(#t[2])\nend\n", [[1, "alpha", 2, "2"], [7, "beta", 2, "2"], [-4, "gamma", 2, "2"]]],
+  ["func", "return function(n, text)\n    local t = {} table.insert(t, function() return 7 end) return t[1](), text\nend\n", [[1, "alpha", 7, "alpha"], [7, "beta", 7, "beta"], [-4, "gamma", 7, "gamma"]]],
+  ["nested", "return function(n, text)\n    local t = {} table.insert(t, {item_id = \"i\" .. n, opts = {text}}) return #t, t[1].opts[1]\nend\n", [[1, "alpha", 1, "alpha"], [7, "beta", 1, "beta"], [-4, "gamma", 1, "gamma"]]],
+  ["literal tbl", "return function(n, text)\n    local t = {{a = 0}} table.insert(t, {a = 1}) return #t, tostring(t[2].a)\nend\n", [[1, "alpha", 2, "1"], [7, "beta", 2, "1"], [-4, "gamma", 2, "1"]]],
+  ["bool computed", "return function(n, text)\n    local t = {} table.insert(t, n > 1) return #t, tostring(t[1])\nend\n", [[1, "alpha", 1, "false"], [7, "beta", 1, "true"], [-4, "gamma", 1, "false"]]],
+  ["nil", "return function(n, text)\n    local t = {} table.insert(t, nil) return #t, text\nend\n", [[1, "alpha", 0, "alpha"], [7, "beta", 0, "beta"], [-4, "gamma", 0, "gamma"]]],
+  ["num computed", "return function(n, text)\n    local t = {} table.insert(t, n * 2) return t[1], text\nend\n", [[1, "alpha", 2, "alpha"], [7, "beta", 14, "beta"], [-4, "gamma", -8, "gamma"]]],
+  ["closure upval", "return function(n, text)\n    local t = {} table.insert(t, function() return n end) return t[1](), text\nend\n", [[1, "alpha", 1, "alpha"], [7, "beta", 7, "beta"], [-4, "gamma", -4, "gamma"]]],
+  ["table from call", "return function(n, text)\n    local function mk2() return {x = n} end local t = {} table.insert(t, mk2()) return t[1].x, text\nend\n", [[1, "alpha", 1, "alpha"], [7, "beta", 7, "beta"], [-4, "gamma", -4, "gamma"]]],
+  ["table reused", "return function(n, text)\n    local t = {} local v = {a = 1} table.insert(t, v) table.insert(t, v) v.a = 5 return #t, tostring(t[1].a + t[2].a)\nend\n", [[1, "alpha", 2, "10"], [7, "beta", 2, "10"], [-4, "gamma", 2, "10"]]],
+  ["self", "return function(n, text)\n    local t = {} table.insert(t, t) return #t, tostring(t[1] == t)\nend\n", [[1, "alpha", 1, "true"], [7, "beta", 1, "true"], [-4, "gamma", 1, "true"]]],
+  ["gc many", "return function(n, text)\n    local t = {} for i = 1, 3000 do table.insert(t, {i = i, s = \"v\" .. i}) end return #t, t[3000].s\nend\n", [[1, "alpha", 3000, "v3000"], [7, "beta", 3000, "v3000"], [-4, "gamma", 3000, "v3000"]]],
+  ["else", "return function(n, text)\n    local t = {} if n > 100 then table.insert(t, {a = 1}) else table.insert(t, {b = 2}) end return #t, tostring(t[1].b)\nend\n", [[1, "alpha", 1, "2"], [7, "beta", 1, "2"], [-4, "gamma", 1, "2"]]],
+  ["while", "return function(n, text)\n    local t = {} local i = 0 while i < 4 do i = i + 1 table.insert(t, {i}) end return #t, tostring(t[4][1])\nend\n", [[1, "alpha", 4, "4"], [7, "beta", 4, "4"], [-4, "gamma", 4, "4"]]],
+  ["buffer", "return function(n, text)\n    local t = {} table.insert(t, buffer.create(4)) return buffer.len(t[1]), text\nend\n", [[1, "alpha", 4, "alpha"], [7, "beta", 4, "beta"], [-4, "gamma", 4, "gamma"]]],
+  ["vector", "return function(n, text)\n    local t = {} table.insert(t, vector.create(1, 2, 3)) return t[1].x, text\nend\n", [[1, "alpha", 1, "alpha"], [7, "beta", 1, "beta"], [-4, "gamma", 1, "gamma"]]],
+  ["string computed", "return function(n, text)\n    local t = {} table.insert(t, text:upper()) return #t, t[1]\nend\n", [[1, "alpha", 1, "ALPHA"], [7, "beta", 1, "BETA"], [-4, "gamma", 1, "GAMMA"]]],
+  ["upvalue table", "return function(n, text)\n    local t = {} local function add(v) table.insert(t, {v = v}) end add(1) add(2) return #t, tostring(t[2].v)\nend\n", [[1, "alpha", 2, "2"], [7, "beta", 2, "2"], [-4, "gamma", 2, "2"]]],
+]) {
+  const compilation = await compilePackage(compiler, profile, pack, [{ name: "main", source }]);
+  const instance = instantiateArtifact(compilation.artifact);
+  for (const [value, text, expectedNumber, expectedText] of expected) {
+    const result = invoke(instance, value, text);
+    assert.equal(result.status, 0, `${label}: ${JSON.stringify(result)}`);
+    assert.equal(result.number, expectedNumber, `${label}: ${JSON.stringify(result)}`);
+    assert.equal(result.text, expectedText, `${label}: ${JSON.stringify(result)}`);
+  }
+}
+
+// string.len of a constant string. The optimizer drops the string CHECK_TAG because the register
+// was loaded from a string constant. Expected values come from the pinned Luau interpreter.
+for (const [label, source, expected] of [
+  ["const", "return function(n, text)\n    return string.len(\"500ml\"), text\nend\n", [[1, "alpha", 5, "alpha"], [7, "beta", 5, "beta"], [-4, "gamma", 5, "gamma"]]],
+  ["cmp", "return function(n, text)\n    local c = \"500ml\" return (string.len(text) > string.len(c)) and 1 or 0, text\nend\n", [[1, "alpha", 0, "alpha"], [7, "beta", 0, "beta"], [-4, "gamma", 0, "gamma"]]],
+  ["arg", "return function(n, text)\n    return string.len(text), text\nend\n", [[1, "alpha", 5, "alpha"], [7, "beta", 4, "beta"], [-4, "gamma", 5, "gamma"]]],
+  ["hash", "return function(n, text)\n    local c = \"500ml\" return #c, text\nend\n", [[1, "alpha", 5, "alpha"], [7, "beta", 5, "beta"], [-4, "gamma", 5, "gamma"]]],
+  ["method", "return function(n, text)\n    return (\"500ml\"):len(), text\nend\n", [[1, "alpha", 5, "alpha"], [7, "beta", 5, "beta"], [-4, "gamma", 5, "gamma"]]],
+  ["empty", "return function(n, text)\n    return string.len(\"\"), text\nend\n", [[1, "alpha", 0, "alpha"], [7, "beta", 0, "beta"], [-4, "gamma", 0, "gamma"]]],
+  ["loop", "return function(n, text)\n    local s = 0 for i = 1, 3 do s = s + string.len(\"ab\") end return s, text\nend\n", [[1, "alpha", 6, "alpha"], [7, "beta", 6, "beta"], [-4, "gamma", 6, "gamma"]]],
+  ["two", "return function(n, text)\n    return string.len(\"ab\") + string.len(\"cde\"), text\nend\n", [[1, "alpha", 5, "alpha"], [7, "beta", 5, "beta"], [-4, "gamma", 5, "gamma"]]],
+  ["if", "return function(n, text)\n    if string.len(\"abc\") > 2 then return 1, text end return 0, text\nend\n", [[1, "alpha", 1, "alpha"], [7, "beta", 1, "beta"], [-4, "gamma", 1, "gamma"]]],
+  ["reassign", "return function(n, text)\n    local c = \"500ml\" c = text return string.len(c), text\nend\n", [[1, "alpha", 5, "alpha"], [7, "beta", 4, "beta"], [-4, "gamma", 5, "gamma"]]],
+  ["concat", "return function(n, text)\n    return string.len(\"a\" .. text), text\nend\n", [[1, "alpha", 6, "alpha"], [7, "beta", 5, "beta"], [-4, "gamma", 6, "gamma"]]],
+  ["other builtins", "return function(n, text)\n    return string.byte(\"A\") + #string.rep(\"ab\", 2), string.upper(\"x\") .. string.sub(\"hello\", 2, 3) .. string.char(66)\nend\n", [[1, "alpha", 69, "XelB"], [7, "beta", 69, "XelB"], [-4, "gamma", 69, "XelB"]]],
+  ["long", "return function(n, text)\n    local s = \"0123456789\" return string.len(s) * string.len(s), text\nend\n", [[1, "alpha", 100, "alpha"], [7, "beta", 100, "beta"], [-4, "gamma", 100, "gamma"]]],
+  ["escape", "return function(n, text)\n    return string.len(\"a\\\\0b\\\\n\"), text\nend\n", [[1, "alpha", 6, "alpha"], [7, "beta", 6, "beta"], [-4, "gamma", 6, "gamma"]]],
+  ["number arg", "return function(n, text)\n    return string.len(12345), text\nend\n", [[1, "alpha", 5, "alpha"], [7, "beta", 5, "beta"], [-4, "gamma", 5, "gamma"]]],
+  ["nonstring", "return function(n, text)\n    local ok = pcall(string.len, nil) return ok and 1 or 0, text\nend\n", [[1, "alpha", 0, "alpha"], [7, "beta", 0, "beta"], [-4, "gamma", 0, "gamma"]]],
+  ["after yieldless call", "return function(n, text)\n    local c = \"500ml\" local x = tostring(n) return string.len(c) + string.len(x), text\nend\n", [[1, "alpha", 6, "alpha"], [7, "beta", 6, "beta"], [-4, "gamma", 7, "gamma"]]],
+]) {
+  const compilation = await compilePackage(compiler, profile, pack, [{ name: "main", source }]);
+  const instance = instantiateArtifact(compilation.artifact);
+  for (const [value, text, expectedNumber, expectedText] of expected) {
+    const result = invoke(instance, value, text);
+    assert.equal(result.status, 0, `${label}: ${JSON.stringify(result)}`);
+    assert.equal(result.number, expectedNumber, `${label}: ${JSON.stringify(result)}`);
+    assert.equal(result.text, expectedText, `${label}: ${JSON.stringify(result)}`);
+  }
+}
+
+// A function in code after an always-taken return. Luau gives the dead function a bytecode id
+// and omits it from the proto graph, so bytecode ids are not dense. Expected values come from the
+// pinned Luau interpreter.
+for (const [label, source, expected] of [
+  ["do", "return function(n, text)\n    do return 0, text end local function f() end f() return 1, text\nend\n", [[1, "alpha", 0, "alpha"], [7, "beta", 0, "beta"], [-4, "gamma", 0, "gamma"]]],
+  ["const if", "return function(n, text)\n    local h = 10 if h <= 24 then return 0, text end local function f() end f() return 1, text\nend\n", [[1, "alpha", 0, "alpha"], [7, "beta", 0, "beta"], [-4, "gamma", 0, "gamma"]]],
+  ["inner if", "return function(n, text)\n    local h = 10 if h <= 24 then return 0, text end if text == \"yes\" then local function f() end f() end return 1, text\nend\n", [[1, "alpha", 0, "alpha"], [7, "beta", 0, "beta"], [-4, "gamma", 0, "gamma"]]],
+  ["uncalled", "return function(n, text)\n    local h = 10 if h <= 24 then return 0, text end local function f() end return 1, text\nend\n", [[1, "alpha", 0, "alpha"], [7, "beta", 0, "beta"], [-4, "gamma", 0, "gamma"]]],
+  ["dynamic", "return function(n, text)\n    if n <= 24 then return 0, text end local function f() end f() return 1, text\nend\n", [[1, "alpha", 0, "alpha"], [7, "beta", 0, "beta"], [-4, "gamma", 0, "gamma"]]],
+  ["dead nested", "return function(n, text)\n    do return 0, text end local function f() local function g() return 2 end return g() end return f(), text\nend\n", [[1, "alpha", 0, "alpha"], [7, "beta", 0, "beta"], [-4, "gamma", 0, "gamma"]]],
+  ["dead closure upval", "return function(n, text)\n    local k = 5 do return k, text end local function f() return k end return f(), text\nend\n", [[1, "alpha", 5, "alpha"], [7, "beta", 5, "beta"], [-4, "gamma", 5, "gamma"]]],
+  ["while true", "return function(n, text)\n    while true do return 3, text end local function f() end f() return 1, text\nend\n", [[1, "alpha", 3, "alpha"], [7, "beta", 3, "beta"], [-4, "gamma", 3, "gamma"]]],
+  ["dead then live fn", "return function(n, text)\n    local function live() return 4 end do return live(), text end local function f() end f() return 1, text\nend\n", [[1, "alpha", 4, "alpha"], [7, "beta", 4, "beta"], [-4, "gamma", 4, "gamma"]]],
+  ["live after", "return function(n, text)\n    local function g() return 9 end if false then local function f() return 1 end return f(), text end return g(), text\nend\n", [[1, "alpha", 9, "alpha"], [7, "beta", 9, "beta"], [-4, "gamma", 9, "gamma"]]],
+  ["dead calls live", "return function(n, text)\n    local function g() return 9 end local r = g() do return r, text end local function f() return g() end return f(), text\nend\n", [[1, "alpha", 9, "alpha"], [7, "beta", 9, "beta"], [-4, "gamma", 9, "gamma"]]],
+  ["error dead", "return function(n, text)\n    do return 2, text end local function f() error(\"x\") end f() return 1, text\nend\n", [[1, "alpha", 2, "alpha"], [7, "beta", 2, "beta"], [-4, "gamma", 2, "gamma"]]],
+  ["method dead", "return function(n, text)\n    local o = {} function o.m() return 5 end do return o.m(), text end function o.dead() return 6 end return o.dead(), text\nend\n", [[1, "alpha", 5, "alpha"], [7, "beta", 5, "beta"], [-4, "gamma", 5, "gamma"]]],
+  ["many dead", "return function(n, text)\n    if true then return 7, text end local function a() end local function b() a() end local function c() b() end c() return 1, text\nend\n", [[1, "alpha", 7, "alpha"], [7, "beta", 7, "beta"], [-4, "gamma", 7, "gamma"]]],
+  ["feedback call", "return function(n, text)\n    local function id(x) return x end local s = 0 for i = 1, 5 do s = s + id(i) end do return s, text end local function f() end f() return 1, text\nend\n", [[1, "alpha", 15, "alpha"], [7, "beta", 15, "beta"], [-4, "gamma", 15, "gamma"]]],
+]) {
+  const compilation = await compilePackage(compiler, profile, pack, [{ name: "main", source }]);
+  const instance = instantiateArtifact(compilation.artifact);
+  for (const [value, text, expectedNumber, expectedText] of expected) {
+    const result = invoke(instance, value, text);
+    assert.equal(result.status, 0, `${label}: ${JSON.stringify(result)}`);
+    assert.equal(result.number, expectedNumber, `${label}: ${JSON.stringify(result)}`);
+    assert.equal(result.text, expectedText, `${label}: ${JSON.stringify(result)}`);
+  }
+}
+
+
+// The repros of the second ReAgent evidence round, invoked with (30, "yes") as recorded there.
+for (const [label, body, expectedNumber] of [
+  ["table.insert of a table literal", `local t = {} table.insert(t, {a = 1}) return #t, text`, 1],
+  ["table.insert of a local table", `local t = {} local v = {a = 1} table.insert(t, v) return #t, text`, 1],
+  ["table.insert then field read", `local t = {} table.insert(t, {a = 1}) return t[1].a, text`, 1],
+  ["table.insert of a string", `local t = {} table.insert(t, "x") return #t, text`, 1],
+  ["length index of a table", `local t = {} t[#t + 1] = {a = 1} return #t, text`, 1],
+  ["table value in a loop", `local t = {} for i = 1, 3 do table.insert(t, {id = i}) end return t[3].id, text`, 3],
+  ["table value in an if", `local t = {} if text == "yes" then table.insert(t, {a = n}) end return t[1].a, text`, 30],
+  ["string.len of a constant", `return string.len("500ml"), text`, 5],
+  ["string.len compare", `local c = "500ml" return (string.len(text) > string.len(c)) and 1 or 0, text`, 0],
+  ["string.len of an argument", `return string.len(text), text`, 3],
+  ["length of a constant string", `local c = "500ml" return #c, text`, 5],
+  ["len method of a constant", `return ("500ml"):len(), text`, 5],
+  ["dead function after do return", `do return 0, text end local function f() end f() return 1, text`, 0],
+  ["dead function after constant if", `local h = 10 if h <= 24 then return 0, text end local function f() end f() return 1, text`, 0],
+  ["dead function in an inner if", `local h = 10 if h <= 24 then return 0, text end if text == "yes" then local function f() end f() end return 1, text`, 0],
+  ["dead function never called", `local h = 10 if h <= 24 then return 0, text end local function f() end return 1, text`, 0],
+  ["live function after dynamic if", `if n <= 24 then return 0, text end local function f() end f() return 1, text`, 1],
+  ["numeric for with a constant nil limit", `local ok, message = pcall(function() local limit = nil for i = 1, limit do end end) return ok and 1 or 0, text`, 0],
+]) {
+  const source = `return function(n, text)\n    ${body}\nend\n`;
+  const compilation = await compilePackage(compiler, profile, pack, [{ name: "main", source }]);
+  const result = invoke(instantiateArtifact(compilation.artifact), 30, "yes");
+  assert.equal(result.status, 0, `${label}: ${JSON.stringify(result)}`);
+  assert.equal(result.number, expectedNumber, `${label}: ${JSON.stringify(result)}`);
+  assert.equal(result.text, "yes", `${label}: ${JSON.stringify(result)}`);
+}

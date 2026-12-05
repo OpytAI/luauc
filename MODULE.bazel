@@ -68,10 +68,11 @@ http_archive(
         "//third_party/luau:patches/0025-aot-literal-key-templates.patch",
         "//third_party/luau:patches/0026-closed-table-field-liveness.patch",
         "//third_party/luau:patches/0027-parser-fatal-unwind.patch",
+        "//third_party/luau:patches/0028-runtime-operand-names.patch",
     ],
     # Bazel 9 caches this archive by the attribute text. Patch file bytes are not part of that key.
     # Keep the digest below equal to the patchset sha256 so a patch edit fetches Luau again.
-    patch_cmds = ["true # patchset 797f88b7e7e7125fb5f5c7cce7af7e370abd4317e4e2153df8816032cea3a86b"],
+    patch_cmds = ["true # patchset 3d881795a77af6a2f38bb866e39ddbad275d349ac7ff25f6cb7bf6a1a9b73b81"],
     sha256 = "e51ead5f541633693d548057e0431927f3036c13b185fdb37fbc3f5a261e6676",
     strip_prefix = "luau-0.725",
     type = "tar.gz",

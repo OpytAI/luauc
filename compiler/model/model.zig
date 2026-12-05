@@ -1070,7 +1070,12 @@ pub fn classifyStaticRequire(
     const in_package = resolved.moduleByName(path) != null;
     const in_host = hostModuleListed(host_modules, path);
     if (in_package and in_host) {
-        diagnostics.recordPhase("HostModuleCollision", path);
+        diagnostics.recordMessageAt(
+            "HostModuleCollision",
+            snapshot.instructionSourceLine(function, get_id),
+            "require(\"{s}\"): the package has a module with this name and the runtime profile lists a host module with the same name. Rename one of them",
+            .{path[0..@min(path.len, 160)]},
+        );
         return Error.HostModuleCollision;
     }
     if (in_package) {
@@ -1093,7 +1098,7 @@ pub fn classifyStaticRequire(
             .name = path,
         };
     }
-    diagnostics.recordModuleNotInPackage(path);
+    diagnostics.recordModuleNotInPackage(path, snapshot.instructionSourceLine(function, get_id));
     return Error.ModuleNotInPackage;
 }
 
@@ -1407,6 +1412,16 @@ pub fn scanImportNeedsFor(
                         diagnostics.trace(safe_text);
                         return Error.UnsupportedControlFlow;
                     },
+                }
+            },
+            .jump => if (instruction_value.operand_count == 1) {
+                // An unconditional exit at FORNPREP raises through the loop preparation helper.
+                const exit = try snapshot.irOperand(instruction_value, 0);
+                if (exit.kind == .vm_exit and exit.value < proto.code_count and
+                    @as(u8, @truncate(try snapshot.bytecodeWord(proto, exit.value))) == abi.lop_fornprep)
+                {
+                    needs.forn_prepare = true;
+                    needs.set_location = true;
                 }
             },
             .check_tag => if (instruction_value.operand_count == 3) {

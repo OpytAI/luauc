@@ -1,0 +1,818 @@
+diff --git a/Compiler/src/Compiler.cpp b/Compiler/src/Compiler.cpp
+--- a/Compiler/src/Compiler.cpp
++++ b/Compiler/src/Compiler.cpp
+@@ -539,7 +539,9 @@
+         if (options.debugLevel >= 1 && func->debugname.value)
+             bytecode.setDebugFunctionName(sref(func->debugname));
+ 
+-        if (options.debugLevel >= 2 && !upvals.empty())
++        // luauc PATCH: record upvalue names at debugLevel 1. Run-time errors name the operand.
++        // The codegen conditions on debugLevel stay as they are, so the bytecode is unchanged.
++        if (options.debugLevel >= 1 && !upvals.empty())
+         {
+             for (AstLocal* l : upvals)
+                 bytecode.pushDebugUpval(sref(l->name));
+@@ -4944,7 +4946,8 @@
+ 
+             l->allocated = false;
+ 
+-            if (options.debugLevel >= 2)
++            // luauc PATCH: record local names at debugLevel 1 (see the upvalue names above).
++            if (options.debugLevel >= 1)
+             {
+                 uint32_t debugpc = bytecode.getDebugPC();
+ 
+diff --git a/VM/src/ldebug.cpp b/VM/src/ldebug.cpp
+--- a/VM/src/ldebug.cpp
++++ b/VM/src/ldebug.cpp
+@@ -254,26 +254,657 @@
+     return nullptr;
+ }
+ 
++
++// luauc PATCH: operand names for run-time errors, in the style of Lua 5.1 getobjname.
++//
++// An error such as "attempt to call a nil value" gets a suffix that names the operand:
++// " (local 'x')", " (global 'x')", " (upvalue 'x')", " (field 'x' of 'y')", " (method 'x')".
++//
++// The strict AOT runtime has no bytecode pc at run time. It knows the source line of the active
++// frame. So the name is resolved per source line, for bytecode frames and for AOT frames alike:
++// take each instruction on the line that uses the register in the failing role, resolve the name
++// of the register at that instruction, and use the name only when every such instruction agrees.
++// The interpreter and AOT code therefore report the same text.
++//
++// A bytecode frame reads the debug data from its Proto. An AOT frame has no bytecode in its Proto,
++// so the generated program carries a debug blob (see runtime/include/aot_runtime_v1.h,
++// LUAUC_AOT_DEBUG_V1) and the runtime returns the record of the active function.
++
++#if defined(LUAUC_RUNTIME)
++extern "C" const unsigned char* luauc_runtime_v1_debug_record(lua_State* L, const Proto* p, const unsigned char** blob);
++#endif
++
++enum LuaucUse
++{
++    LUAUC_USE_CALL,
++    LUAUC_USE_INDEX,
++    LUAUC_USE_ARITH,
++    LUAUC_USE_CONCAT,
++    LUAUC_USE_COMPARE,
++    LUAUC_USE_LENGTH,
++    LUAUC_USE_ITERATE,
++    LUAUC_USE_FOR,
++    LUAUC_USE_METHOD,
++};
++
++struct LuaucDebugView
++{
++    const Proto* p;            // constants. Also code, lines and names for a bytecode frame.
++    const unsigned char* blob; // AOT debug blob, or null for a bytecode frame
++    const unsigned char* rec;  // AOT record of this function
++    int sizecode;
++};
++
++struct LuaucObjName
++{
++    const char* kind;
++    const char* name;
++    const char* parent;
++};
++
++static unsigned int luaucRead32(const unsigned char* at)
++{
++    unsigned int value;
++    memcpy(&value, at, sizeof(value));
++    return value;
++}
++
++static Instruction luaucInsn(const LuaucDebugView& v, int pc)
++{
++    if (!v.blob)
++        return v.p->code[pc];
++    return luaucRead32(v.blob + luaucRead32(v.rec + 0) + size_t(pc) * 4);
++}
++
++static int luaucLine(const LuaucDebugView& v, int pc)
++{
++    if (!v.blob)
++        return luaG_getline(const_cast<Proto*>(v.p), pc);
++    return int(luaucRead32(v.blob + luaucRead32(v.rec + 8) + size_t(pc) * 4));
++}
++
++static const char* luaucLocalName(const LuaucDebugView& v, int reg, int pc)
++{
++    if (!v.blob)
++    {
++        const LocVar* var = luaF_findlocal(v.p, reg, pc);
++        return var ? getstr(var->varname) : NULL;
++    }
++    const unsigned char* locals = v.blob + luaucRead32(v.rec + 12);
++    unsigned int count = luaucRead32(v.rec + 16);
++    for (unsigned int i = 0; i < count; ++i)
++    {
++        const unsigned char* local = locals + size_t(i) * 16;
++        if (int(luaucRead32(local + 12)) == reg && pc >= int(luaucRead32(local + 4)) && pc < int(luaucRead32(local + 8)))
++            return reinterpret_cast<const char*>(v.blob + luaucRead32(local + 0));
++    }
++    return NULL;
++}
++
++static const char* luaucUpvalueName(const LuaucDebugView& v, int index)
++{
++    if (!v.blob)
++        return index < v.p->sizeupvalues && v.p->upvalues[index] ? getstr(v.p->upvalues[index]) : NULL;
++    if (unsigned(index) >= luaucRead32(v.rec + 24))
++        return NULL;
++    return reinterpret_cast<const char*>(v.blob + luaucRead32(v.blob + luaucRead32(v.rec + 20) + size_t(index) * 4));
++}
++
++static const char* luaucConstantName(const LuaucDebugView& v, unsigned int k)
++{
++    if (k >= unsigned(v.p->sizek) || !ttisstring(&v.p->k[k]))
++        return NULL;
++    const TString* name = tsvalue(&v.p->k[k]);
++    // A long or binary key does not help the reader of an error message.
++    if (name->len == 0 || name->len > 64 || strlen(getstr(name)) != size_t(name->len))
++        return NULL;
++    return getstr(name);
++}
++
++static int luaucOpLength(LuauOpcode op)
++{
++    switch (op)
++    {
++    case LOP_GETGLOBAL:
++    case LOP_SETGLOBAL:
++    case LOP_GETIMPORT:
++    case LOP_GETTABLEKS:
++    case LOP_SETTABLEKS:
++    case LOP_NAMECALL:
++    case LOP_JUMPIFEQ:
++    case LOP_JUMPIFLE:
++    case LOP_JUMPIFLT:
++    case LOP_JUMPIFNOTEQ:
++    case LOP_JUMPIFNOTLE:
++    case LOP_JUMPIFNOTLT:
++    case LOP_NEWTABLE:
++    case LOP_SETLIST:
++    case LOP_FORGLOOP:
++    case LOP_LOADKX:
++    case LOP_FASTCALL2:
++    case LOP_FASTCALL2K:
++    case LOP_FASTCALL3:
++    case LOP_JUMPXEQKNIL:
++    case LOP_JUMPXEQKB:
++    case LOP_JUMPXEQKN:
++    case LOP_JUMPXEQKS:
++    case LOP_GETUDATAKS:
++    case LOP_SETUDATAKS:
++    case LOP_NAMECALLUDATA:
++    case LOP_CMPPROTO:
++        return 2;
++    default:
++        return 1;
++    }
++}
++
++// True when the instruction writes `reg`. An opcode that is not listed counts as a writer of
++// every register at or above its A operand. That only removes a name. It never invents one.
++static bool luaucWrites(Instruction insn, int reg)
++{
++    int a = LUAU_INSN_A(insn);
++    switch (LuauOpcode(LUAU_INSN_OP(insn)))
++    {
++    case LOP_NOP:
++    case LOP_BREAK:
++    case LOP_SETGLOBAL:
++    case LOP_SETUPVAL:
++    case LOP_CLOSEUPVALS:
++    case LOP_SETTABLE:
++    case LOP_SETTABLEKS:
++    case LOP_SETTABLEN:
++    case LOP_SETUDATAKS:
++    case LOP_RETURN:
++    case LOP_JUMP:
++    case LOP_JUMPBACK:
++    case LOP_JUMPIF:
++    case LOP_JUMPIFNOT:
++    case LOP_JUMPIFEQ:
++    case LOP_JUMPIFLE:
++    case LOP_JUMPIFLT:
++    case LOP_JUMPIFNOTEQ:
++    case LOP_JUMPIFNOTLE:
++    case LOP_JUMPIFNOTLT:
++    case LOP_JUMPX:
++    case LOP_JUMPXEQKNIL:
++    case LOP_JUMPXEQKB:
++    case LOP_JUMPXEQKN:
++    case LOP_JUMPXEQKS:
++    case LOP_SETLIST:
++    case LOP_FASTCALL:
++    case LOP_FASTCALL1:
++    case LOP_FASTCALL2:
++    case LOP_FASTCALL2K:
++    case LOP_FASTCALL3:
++    case LOP_COVERAGE:
++    case LOP_CAPTURE:
++    case LOP_PREPVARARGS:
++    case LOP_NATIVECALL:
++        return false;
++    case LOP_LOADNIL:
++    case LOP_LOADB:
++    case LOP_LOADN:
++    case LOP_LOADK:
++    case LOP_LOADKX:
++    case LOP_MOVE:
++    case LOP_GETGLOBAL:
++    case LOP_GETUPVAL:
++    case LOP_GETIMPORT:
++    case LOP_GETTABLE:
++    case LOP_GETTABLEKS:
++    case LOP_GETTABLEN:
++    case LOP_GETUDATAKS:
++    case LOP_NEWCLOSURE:
++    case LOP_DUPCLOSURE:
++    case LOP_ADD:
++    case LOP_SUB:
++    case LOP_MUL:
++    case LOP_DIV:
++    case LOP_MOD:
++    case LOP_POW:
++    case LOP_IDIV:
++    case LOP_ADDK:
++    case LOP_SUBK:
++    case LOP_MULK:
++    case LOP_DIVK:
++    case LOP_MODK:
++    case LOP_POWK:
++    case LOP_IDIVK:
++    case LOP_SUBRK:
++    case LOP_DIVRK:
++    case LOP_AND:
++    case LOP_OR:
++    case LOP_ANDK:
++    case LOP_ORK:
++    case LOP_CONCAT:
++    case LOP_NOT:
++    case LOP_MINUS:
++    case LOP_LENGTH:
++    case LOP_NEWTABLE:
++    case LOP_DUPTABLE:
++        return reg == a;
++    case LOP_NAMECALL:
++    case LOP_NAMECALLUDATA:
++        return reg == a || reg == a + 1;
++    default:
++        // CALL, GETVARARGS, the for loops and every opcode this table does not know.
++        return reg >= a;
++    }
++}
++
++// The pc of the last instruction before `lastpc` that writes `reg`, or -1 when a jump makes that
++// unknown (Lua 5.4 findsetreg). A forward jump over the write means the write may not have run.
++static int luaucFindSetReg(const LuaucDebugView& v, int lastpc, int reg)
++{
++    int setreg = -1;
++    int jumptarget = 0;
++    for (int pc = 0; pc < lastpc;)
++    {
++        Instruction insn = luaucInsn(v, pc);
++        LuauOpcode op = LuauOpcode(LUAU_INSN_OP(insn));
++        int target = -1;
++        switch (op)
++        {
++        case LOP_JUMP:
++        case LOP_JUMPBACK:
++        case LOP_JUMPIF:
++        case LOP_JUMPIFNOT:
++        case LOP_JUMPIFEQ:
++        case LOP_JUMPIFLE:
++        case LOP_JUMPIFLT:
++        case LOP_JUMPIFNOTEQ:
++        case LOP_JUMPIFNOTLE:
++        case LOP_JUMPIFNOTLT:
++        case LOP_JUMPXEQKNIL:
++        case LOP_JUMPXEQKB:
++        case LOP_JUMPXEQKN:
++        case LOP_JUMPXEQKS:
++        case LOP_FORNPREP:
++        case LOP_FORNLOOP:
++        case LOP_FORGLOOP:
++        case LOP_FORGPREP:
++        case LOP_FORGPREP_INEXT:
++        case LOP_FORGPREP_NEXT:
++        case LOP_CMPPROTO:
++            target = pc + 1 + LUAU_INSN_D(insn);
++            break;
++        case LOP_JUMPX:
++            target = pc + 1 + LUAU_INSN_E(insn);
++            break;
++        case LOP_FASTCALL:
++        case LOP_FASTCALL1:
++        case LOP_FASTCALL2:
++        case LOP_FASTCALL2K:
++        case LOP_FASTCALL3:
++            // A builtin that succeeds skips to the instruction after the CALL.
++            target = pc + 1 + LUAU_INSN_C(insn) + 1;
++            break;
++        default:
++            break;
++        }
++        if (target >= 0 && target <= lastpc && target > jumptarget)
++            jumptarget = target;
++        if (luaucWrites(insn, reg))
++            setreg = pc < jumptarget ? -1 : pc;
++        pc += luaucOpLength(op);
++    }
++    return setreg;
++}
++
++static bool luaucObjName(const LuaucDebugView& v, int lastpc, int reg, LuaucObjName* out, int depth)
++{
++    out->kind = NULL;
++    out->name = NULL;
++    out->parent = NULL;
++
++    if (const char* local = luaucLocalName(v, reg, lastpc))
++    {
++        out->kind = "local";
++        out->name = local;
++        return true;
++    }
++    if (depth >= 4)
++        return false;
++
++    int pc = luaucFindSetReg(v, lastpc, reg);
++    if (pc < 0)
++        return false;
++    Instruction insn = luaucInsn(v, pc);
++    LuauOpcode op = LuauOpcode(LUAU_INSN_OP(insn));
++    Instruction aux = luaucOpLength(op) == 2 && pc + 1 < v.sizecode ? luaucInsn(v, pc + 1) : 0;
++    switch (op)
++    {
++    case LOP_MOVE:
++        // A copy from a lower register is a copy of a local (Lua 5.1 getobjname).
++        if (LUAU_INSN_B(insn) < LUAU_INSN_A(insn))
++            return luaucObjName(v, pc, LUAU_INSN_B(insn), out, depth + 1);
++        return false;
++    case LOP_GETGLOBAL:
++        out->kind = "global";
++        out->name = luaucConstantName(v, aux);
++        return out->name != NULL;
++    case LOP_GETIMPORT:
++    {
++        unsigned int count = aux >> 30;
++        const char* id0 = count >= 1 ? luaucConstantName(v, (aux >> 20) & 1023) : NULL;
++        const char* id1 = count >= 2 ? luaucConstantName(v, (aux >> 10) & 1023) : NULL;
++        const char* id2 = count >= 3 ? luaucConstantName(v, aux & 1023) : NULL;
++        if (count == 1 && id0)
++        {
++            out->kind = "global";
++            out->name = id0;
++            return true;
++        }
++        if (count == 2 && id0 && id1)
++        {
++            out->kind = "field";
++            out->name = id1;
++            out->parent = id0;
++            return true;
++        }
++        if (count == 3 && id1 && id2)
++        {
++            out->kind = "field";
++            out->name = id2;
++            out->parent = id1;
++            return true;
++        }
++        return false;
++    }
++    case LOP_GETTABLEKS:
++    {
++        out->kind = "field";
++        out->name = luaucConstantName(v, aux);
++        if (!out->name)
++            return false;
++        LuaucObjName table;
++        if (luaucObjName(v, pc, LUAU_INSN_B(insn), &table, depth + 1))
++            out->parent = table.name;
++        return true;
++    }
++    case LOP_GETUPVAL:
++        out->kind = "upvalue";
++        out->name = luaucUpvalueName(v, LUAU_INSN_B(insn));
++        return out->name != NULL;
++    case LOP_NAMECALL:
++        if (reg != LUAU_INSN_A(insn))
++            return false;
++        out->kind = "method";
++        out->name = luaucConstantName(v, aux);
++        return out->name != NULL;
++    default:
++        return false;
++    }
++}
++
++static bool luaucKeyMatches(const LuaucDebugView& v, Instruction aux, const char* key)
++{
++    if (!key)
++        return true;
++    const char* name = luaucConstantName(v, aux);
++    return name && strcmp(name, key) == 0;
++}
++
++// True when the instruction uses `reg` in the role that `use` describes. `key` is the string key
++// of a failed index or method call, or null. It tells apart several accesses on one line.
++static bool luaucUses(const LuaucDebugView& v, Instruction insn, Instruction aux, int use, int reg, const char* key)
++{
++    int a = LUAU_INSN_A(insn);
++    int b = LUAU_INSN_B(insn);
++    int c = LUAU_INSN_C(insn);
++    switch (LuauOpcode(LUAU_INSN_OP(insn)))
++    {
++    case LOP_CALL:
++        return use == LUAUC_USE_CALL && reg == a;
++    case LOP_GETTABLE:
++    case LOP_SETTABLE:
++    case LOP_GETTABLEN:
++    case LOP_SETTABLEN:
++        return use == LUAUC_USE_INDEX && reg == b;
++    case LOP_GETTABLEKS:
++    case LOP_SETTABLEKS:
++        return use == LUAUC_USE_INDEX && reg == b && luaucKeyMatches(v, aux, key);
++    case LOP_NAMECALL:
++        // The error reports the object in B or its copy in A + 1. The name comes from B.
++        return (use == LUAUC_USE_METHOD || use == LUAUC_USE_INDEX) && (reg == b || reg == a + 1) && luaucKeyMatches(v, aux, key);
++    case LOP_ADD:
++    case LOP_SUB:
++    case LOP_MUL:
++    case LOP_DIV:
++    case LOP_MOD:
++    case LOP_POW:
++    case LOP_IDIV:
++        return use == LUAUC_USE_ARITH && (reg == b || reg == c);
++    case LOP_ADDK:
++    case LOP_SUBK:
++    case LOP_MULK:
++    case LOP_DIVK:
++    case LOP_MODK:
++    case LOP_POWK:
++    case LOP_IDIVK:
++    case LOP_MINUS:
++        return use == LUAUC_USE_ARITH && reg == b;
++    case LOP_SUBRK:
++    case LOP_DIVRK:
++        return use == LUAUC_USE_ARITH && reg == c;
++    case LOP_CONCAT:
++        return use == LUAUC_USE_CONCAT && reg >= b && reg <= c;
++    case LOP_JUMPIFEQ:
++    case LOP_JUMPIFLE:
++    case LOP_JUMPIFLT:
++    case LOP_JUMPIFNOTEQ:
++    case LOP_JUMPIFNOTLE:
++    case LOP_JUMPIFNOTLT:
++        return use == LUAUC_USE_COMPARE && (reg == a || reg == int(aux));
++    case LOP_LENGTH:
++        return use == LUAUC_USE_LENGTH && reg == b;
++    case LOP_FORGPREP:
++    case LOP_FORGPREP_INEXT:
++    case LOP_FORGPREP_NEXT:
++        // The loop preparation rejects a value that cannot be iterated. FORGLOOP is not a use:
++        // the preparation may have replaced the value in A by then.
++        return (use == LUAUC_USE_ITERATE || use == LUAUC_USE_CALL) && reg == a;
++    case LOP_FORNPREP:
++        return use == LUAUC_USE_FOR && reg >= a && reg <= a + 2;
++    default:
++        return false;
++    }
++}
++
++static bool luaucSameName(const LuaucObjName& l, const LuaucObjName& r)
++{
++    if (strcmp(l.kind, r.kind) != 0 || strcmp(l.name, r.name) != 0)
++        return false;
++    if (!l.parent || !r.parent)
++        return l.parent == r.parent;
++    return strcmp(l.parent, r.parent) == 0;
++}
++
++// Writes " (local 'x')" and the like into `buf`, or an empty string when the operand has no
++// single name on the current line.
++static bool luaucOpenView(lua_State* L, CallInfo* ci, LuaucDebugView* view)
++{
++    const Proto* p = ci_func(ci)->l.p;
++    view->p = p;
++    view->blob = NULL;
++    view->rec = NULL;
++    view->sizecode = p->sizecode;
++#if defined(LUAUC_RUNTIME)
++    if (ci->flags & LUA_CALLINFO_NATIVE)
++    {
++        view->rec = luauc_runtime_v1_debug_record(L, p, &view->blob);
++        if (!view->rec || !view->blob)
++            return false;
++        view->sizecode = int(luaucRead32(view->rec + 4));
++    }
++#endif
++    return view->sizecode > 0 && (view->blob || p->code);
++}
++
++static const char* luaucFormatName(const LuaucObjName& name, char* buf, size_t bufsize)
++{
++    if (name.parent)
++        snprintf(buf, bufsize, " (%s '%s' of '%s')", name.kind, name.name, name.parent);
++    else
++        snprintf(buf, bufsize, " (%s '%s')", name.kind, name.name);
++    return buf;
++}
++
++static const char* luaucVarInfoKey(lua_State* L, const TValue* o, int use, const char* key, char* buf, size_t bufsize)
++{
++    buf[0] = 0;
++    CallInfo* ci = L->ci;
++    if (!o || !isLua(ci) || o < ci->base || o >= ci->top)
++        return buf;
++    const Proto* p = ci_func(ci)->l.p;
++    int reg = int(o - ci->base);
++    if (reg >= p->maxstacksize)
++        return buf;
++    int line = currentline(L, ci);
++    if (line <= 0)
++        return buf;
++
++    LuaucDebugView view;
++    if (!luaucOpenView(L, ci, &view))
++        return buf;
++
++    LuaucObjName found = {NULL, NULL, NULL};
++    for (int pc = 0; pc < view.sizecode;)
++    {
++        Instruction insn = luaucInsn(view, pc);
++        int length = luaucOpLength(LuauOpcode(LUAU_INSN_OP(insn)));
++        Instruction aux = length == 2 && pc + 1 < view.sizecode ? luaucInsn(view, pc + 1) : 0;
++        if (luaucLine(view, pc) == line && luaucUses(view, insn, aux, use, reg, key))
++        {
++            LuaucObjName name;
++            bool namecall = LuauOpcode(LUAU_INSN_OP(insn)) == LOP_NAMECALL;
++            if (!luaucObjName(view, pc, namecall ? LUAU_INSN_B(insn) : reg, &name, 0))
++                return buf;
++            if (found.kind && !luaucSameName(found, name))
++                return buf;
++            found = name;
++        }
++        pc += length;
++    }
++    if (!found.kind)
++        return buf;
++    return luaucFormatName(found, buf, bufsize);
++}
++
++static const char* luaucVarInfo(lua_State* L, const TValue* o, int use, char* buf, size_t bufsize)
++{
++    return luaucVarInfoKey(L, o, use, NULL, buf, bufsize);
++}
++
++// An import such as `config.limit` resolves outside the frame registers. When the lookup of
++// `key` fails there, name the part of the import path before `key`.
++static const char* luaucImportInfo(lua_State* L, const char* key, char* buf, size_t bufsize)
++{
++    buf[0] = 0;
++    CallInfo* ci = L->ci;
++    LuaucDebugView view;
++    if (!key || !isLua(ci) || !luaucOpenView(L, ci, &view))
++        return buf;
++    int line = currentline(L, ci);
++    if (line <= 0)
++        return buf;
++
++    LuaucObjName found = {NULL, NULL, NULL};
++    for (int pc = 0; pc < view.sizecode;)
++    {
++        Instruction insn = luaucInsn(view, pc);
++        LuauOpcode op = LuauOpcode(LUAU_INSN_OP(insn));
++        int length = luaucOpLength(op);
++        if (op == LOP_GETIMPORT && pc + 1 < view.sizecode && luaucLine(view, pc) == line)
++        {
++            Instruction aux = luaucInsn(view, pc + 1);
++            unsigned int count = aux >> 30;
++            const char* id0 = count >= 1 ? luaucConstantName(view, (aux >> 20) & 1023) : NULL;
++            const char* id1 = count >= 2 ? luaucConstantName(view, (aux >> 10) & 1023) : NULL;
++            const char* id2 = count >= 3 ? luaucConstantName(view, aux & 1023) : NULL;
++            LuaucObjName name = {NULL, NULL, NULL};
++            if (id0 && id1 && strcmp(id1, key) == 0)
++            {
++                name.kind = "global";
++                name.name = id0;
++            }
++            else if (id0 && id1 && id2 && strcmp(id2, key) == 0)
++            {
++                name.kind = "field";
++                name.name = id1;
++                name.parent = id0;
++            }
++            if (name.kind)
++            {
++                if (found.kind && !luaucSameName(found, name))
++                    return buf;
++                found = name;
++            }
++        }
++        pc += length;
++    }
++    return found.kind ? luaucFormatName(found, buf, bufsize) : buf;
++}
++
++static int luaucUseOf(const char* op)
++{
++    if (strcmp(op, "call") == 0)
++        return LUAUC_USE_CALL;
++    if (strcmp(op, "get length of") == 0)
++        return LUAUC_USE_LENGTH;
++    if (strcmp(op, "iterate over") == 0)
++        return LUAUC_USE_ITERATE;
++    if (strcmp(op, "index") == 0)
++        return LUAUC_USE_INDEX;
++    return -1;
++}
++
++// The operand that made a two-operand operation fail: the one that is not of the wanted type.
++static const TValue* luaucCulprit(const TValue* p1, const TValue* p2, bool (*accepts)(const TValue*))
++{
++    return !accepts(p1) ? p1 : !accepts(p2) ? p2 : NULL;
++}
++
++static bool luaucIsNumeric(const TValue* o)
++{
++    return ttisnumber(o) || ttisinteger(o) || ttisvector(o);
++}
++
++static bool luaucIsConcatenable(const TValue* o)
++{
++    return ttisstring(o) || ttisnumber(o) || ttisinteger(o);
++}
++
+ l_noret luaG_typeerrorL(lua_State* L, const TValue* o, const char* op)
+ {
+     const char* t = luaT_objtypename(L, o);
++    char info[LUA_IDSIZE];
++    int use = luaucUseOf(op);
+ 
+-    luaG_runerror(L, "attempt to %s a %s value", op, t);
++    luaG_runerror(L, "attempt to %s a %s value%s", op, t, use < 0 ? "" : luaucVarInfo(L, o, use, info, sizeof(info)));
+ }
+ 
+ l_noret luaG_forerrorL(lua_State* L, const TValue* o, const char* what)
+ {
+     const char* t = luaT_objtypename(L, o);
++    char info[LUA_IDSIZE];
+ 
+-    luaG_runerror(L, "invalid 'for' %s (number expected, got %s)", what, t);
++    luaG_runerror(L, "invalid 'for' %s (number expected, got %s)%s", what, t, luaucVarInfo(L, o, LUAUC_USE_FOR, info, sizeof(info)));
+ }
+ 
+ l_noret luaG_concaterror(lua_State* L, StkId p1, StkId p2)
+ {
+     const char* t1 = luaT_objtypename(L, p1);
+     const char* t2 = luaT_objtypename(L, p2);
++    char info[LUA_IDSIZE];
+ 
+-    luaG_runerror(L, "attempt to concatenate %s with %s", t1, t2);
++    luaG_runerror(
++        L,
++        "attempt to concatenate %s with %s%s",
++        t1,
++        t2,
++        luaucVarInfo(L, luaucCulprit(p1, p2, luaucIsConcatenable), LUAUC_USE_CONCAT, info, sizeof(info))
++    );
+ }
+ 
+ l_noret luaG_aritherror(lua_State* L, const TValue* p1, const TValue* p2, TMS op)
+@@ -282,10 +913,13 @@
+     const char* t2 = luaT_objtypename(L, p2);
+     const char* opname = luaT_eventname[op] + 2; // skip __ from metamethod name
+ 
++    char info[LUA_IDSIZE];
++    luaucVarInfo(L, luaucCulprit(p1, p2, luaucIsNumeric), LUAUC_USE_ARITH, info, sizeof(info));
++
+     if (t1 == t2)
+-        luaG_runerror(L, "attempt to perform arithmetic (%s) on %s", opname, t1);
++        luaG_runerror(L, "attempt to perform arithmetic (%s) on %s%s", opname, t1, info);
+     else
+-        luaG_runerror(L, "attempt to perform arithmetic (%s) on %s and %s", opname, t1, t2);
++        luaG_runerror(L, "attempt to perform arithmetic (%s) on %s and %s%s", opname, t1, t2, info);
+ }
+ 
+ l_noret luaG_ordererror(lua_State* L, const TValue* p1, const TValue* p2, TMS op)
+@@ -294,7 +928,12 @@
+     const char* t2 = luaT_objtypename(L, p2);
+     const char* opname = (op == TM_LT) ? "<" : (op == TM_LE) ? "<=" : "==";
+ 
+-    luaG_runerror(L, "attempt to compare %s %s %s", t1, opname, t2);
++    // Name the nil operand. A comparison of two non-nil values of different types has no one culprit.
++    char info[LUA_IDSIZE];
++    const TValue* culprit = ttisnil(p1) ? p1 : ttisnil(p2) ? p2 : NULL;
++    luaucVarInfo(L, culprit, LUAUC_USE_COMPARE, info, sizeof(info));
++
++    luaG_runerror(L, "attempt to compare %s %s %s%s", t1, opname, t2, info);
+ }
+ 
+ l_noret luaG_indexerror(lua_State* L, const TValue* p1, const TValue* p2)
+@@ -303,10 +942,16 @@
+     const char* t2 = luaT_objtypename(L, p2);
+     const TString* key = ttisstring(p2) ? tsvalue(p2) : 0;
+ 
++    char info[LUA_IDSIZE];
++    const char* keyname = key && key->len <= 64 && strlen(getstr(key)) == size_t(key->len) ? getstr(key) : NULL;
++    luaucVarInfoKey(L, p1, LUAUC_USE_INDEX, keyname, info, sizeof(info));
++    if (!info[0])
++        luaucImportInfo(L, keyname, info, sizeof(info));
++
+     if (key && key->len <= 64) // limit length to make sure we don't generate very long error messages for very long keys
+-        luaG_runerror(L, "attempt to index %s with '%s'", t1, getstr(key));
++        luaG_runerror(L, "attempt to index %s with '%s'%s", t1, getstr(key), info);
+     else
+-        luaG_runerror(L, "attempt to index %s with %s", t1, t2);
++        luaG_runerror(L, "attempt to index %s with %s%s", t1, t2, info);
+ }
+ 
+ l_noret luaG_missingmembererror(lua_State* L, const TValue* p1, const TValue* p2)
+@@ -321,7 +966,9 @@
+ {
+     const char* t1 = luaT_objtypename(L, p1);
+ 
+-    luaG_runerror(L, "attempt to call missing method '%s' of %s", getstr(p2), t1);
++    char info[LUA_IDSIZE];
++
++    luaG_runerror(L, "attempt to call missing method '%s' of %s%s", getstr(p2), t1, luaucVarInfoKey(L, p1, LUAUC_USE_METHOD, getstr(p2), info, sizeof(info)));
+ }
+ 
+ l_noret luaG_readonlyerror(lua_State* L)
+@@ -329,6 +976,21 @@
+     luaG_runerror(L, "attempt to modify a readonly table");
+ }
+ 
++// luauc PATCH: name the key of a readonly store. An assignment to an undeclared name is a store
++// to the function's environment table, which a sandboxed program cannot modify.
++l_noret luaG_readonlykeyerror(lua_State* L, const TValue* t, const TValue* key)
++{
++    const TString* name = ttisstring(key) ? tsvalue(key) : NULL;
++    if (!name || name->len == 0 || name->len > 64 || strlen(getstr(name)) != size_t(name->len))
++        luaG_readonlyerror(L);
++
++    CallInfo* ci = L->ci;
++    bool global = ttistable(t) && (hvalue(t) == L->gt || (isLua(ci) && hvalue(t) == ci_func(ci)->env));
++    if (global)
++        luaG_runerror(L, "cannot assign global '%s' (globals are read-only; declare it with local)", getstr(name));
++    luaG_runerror(L, "attempt to modify a readonly table (field '%s')", getstr(name));
++}
++
+ static void pusherror(lua_State* L, const char* msg)
+ {
+     CallInfo* ci = L->ci;
+@@ -338,7 +1000,22 @@
+         char chunkbuf[LUA_IDSIZE]; // add file:line information
+         const char* chunkid = luaO_chunkid(chunkbuf, sizeof(chunkbuf), getstr(source), source->len);
+         int line = currentline(L, ci);
+-        luaO_pushfstring(L, "%s:%d: %s", chunkid, line, msg);
++        // luauc PATCH: an AOT frame publishes its line only before an operation that can raise.
++        // When no line is published yet, use the line where the function is defined. Never
++        // print a negative line.
++#if defined(LUAUC_RUNTIME)
++        if (line <= 0 && (ci->flags & LUA_CALLINFO_NATIVE))
++        {
++            const unsigned char* blob = NULL;
++            const unsigned char* rec = luauc_runtime_v1_debug_record(L, getluaproto(ci), &blob);
++            if (rec)
++                line = int(luaucRead32(rec + 32));
++        }
++#endif
++        if (line > 0)
++            luaO_pushfstring(L, "%s:%d: %s", chunkid, line, msg);
++        else
++            luaO_pushfstring(L, "%s: %s", chunkid, msg);
+     }
+     else
+     {
+diff --git a/VM/src/ldebug.h b/VM/src/ldebug.h
+--- a/VM/src/ldebug.h
++++ b/VM/src/ldebug.h
+@@ -22,6 +22,8 @@
+ LUAI_FUNC l_noret luaG_methoderror(lua_State* L, const TValue* p1, const TString* p2);
+ LUAI_FUNC l_noret luaG_missingmembererror(lua_State* L, const TValue* p1, const TValue* p2);
+ LUAI_FUNC l_noret luaG_readonlyerror(lua_State* L);
++// luauc PATCH: a readonly store that knows the table and the key (see ldebug.cpp, luauc operand names).
++LUAI_FUNC l_noret luaG_readonlykeyerror(lua_State* L, const TValue* t, const TValue* key);
+ 
+ LUAI_FUNC LUA_PRINTF_ATTR(2, 3) l_noret luaG_runerrorL(lua_State* L, const char* fmt, ...);
+ LUAI_FUNC void luaG_pusherror(lua_State* L, const char* error);
+diff --git a/VM/src/lvmutils.cpp b/VM/src/lvmutils.cpp
+--- a/VM/src/lvmutils.cpp
++++ b/VM/src/lvmutils.cpp
+@@ -196,7 +196,7 @@
+             if (!ttisnil(oldval) || (tm = fasttm(L, h->metatable, TM_NEWINDEX)) == NULL)
+             {
+                 if (h->readonly)
+-                    luaG_readonlyerror(L);
++                    luaG_readonlykeyerror(L, t, key); // luauc PATCH: was luaG_readonlyerror(L)
+ 
+                 // luaH_set would work but would repeat the lookup so we use luaH_setslot that can reuse oldval if it's safe
+                 TValue* newval = luaH_setslot(L, h, oldval, key);

@@ -165,6 +165,27 @@ struct LuaucRuntimeProgramV1 {
     const LuaucRuntimeModuleV1 *modules;
     uint32_t module_count;
     uint32_t entry_module_id;
+    // Debug blob (LUAUC_AOT_DEBUG_V1), or null. Only run-time error messages read it. It lets an
+    // error name the operand, for example "attempt to call a nil value (global 'f')".
+    //
+    // All integers are little-endian u32. Offsets are from the start of the blob.
+    //   header:        magic "LDBG", proto_count
+    //   proto record:  40 bytes at 8 + 40 * proto_id
+    //                  code_offset, code_count, lines_offset, locals_offset, local_count,
+    //                  upvalues_offset, upvalue_count, name_offset (0 = no name), line_defined, 0
+    //   code:          code_count Luau bytecode words
+    //   lines:         code_count source lines, one for each bytecode word
+    //   local record:  16 bytes: name_offset, start_pc, end_pc, register
+    //   upvalues:      upvalue_count name offsets
+    //   names:         NUL-terminated strings
+    //
+    // The program stores the blob packed: magic "LDBZ", the unpacked size, then tokens.
+    //   token 0x00..0x7f:  copy the next (token + 1) bytes
+    //   token 0x80..0xff:  copy ((token & 0x7f) + 4) bytes from `distance` bytes back in the
+    //                      output. A u16 distance (1..65535) follows the token.
+    // The runtime unpacks it once, when it builds the first error message that needs a name.
+    const uint8_t *debug;
+    uint32_t debug_size;
 };
 
 enum {
@@ -175,7 +196,14 @@ enum {
     LUAUC_AOT_COVERAGE_SITE_V1_SIZE = 8,
     LUAUC_AOT_MODULE_V1_SIZE = 56,
     LUAUC_AOT_PROGRAM_V1_LEGACY_SIZE = 56,
-    LUAUC_AOT_PROGRAM_V1_SIZE = 68,
+    LUAUC_AOT_PROGRAM_V1_MODULES_SIZE = 68,
+    LUAUC_AOT_PROGRAM_V1_SIZE = 76,
+    LUAUC_AOT_DEBUG_V1_MAGIC = 0x4742444c, // "LDBG"
+    LUAUC_AOT_DEBUG_V1_PACKED_MAGIC = 0x5a42444c, // "LDBZ"
+    LUAUC_AOT_DEBUG_V1_MAX_SIZE = 64 * 1024 * 1024,
+    LUAUC_AOT_DEBUG_V1_HEADER_SIZE = 8,
+    LUAUC_AOT_DEBUG_V1_PROTO_SIZE = 40,
+    LUAUC_AOT_DEBUG_V1_LOCAL_SIZE = 16,
 };
 
 extern const uint8_t luauc_runtime_v1_layout_sha256[32];

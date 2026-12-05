@@ -37,7 +37,7 @@ if (descriptionView.getUint32(0, true) !== 1 || descriptionView.getUint32(8, tru
   throw new Error("compiler description drifted");
 release(description);
 
-const frontendContract = Buffer.from("0f8b05aedc5c9be4809650846071b86f4c2b964e0a6620a029a03709df7d6826", "hex");
+const frontendContract = Buffer.from("d13887c9bb6050f134100b8201b280f1ca16212b0b0a40c4444ec49fb8f5dd02", "hex");
 
 function createContext(profile, pack, expectedStatus = 0) {
   const profileInput = allocation(profile), packInput = allocation(pack), result = allocation(72);
@@ -280,13 +280,13 @@ const packExports = new WebAssembly.Module(hostModulesPack);
 if (!WebAssembly.Module.exports(packExports).some((item) => item.name === "luauc_runtime_v1_host_module_missing" && item.kind === "function"))
   throw new Error("host-module pack does not export luauc_runtime_v1_host_module_missing");
 const unlistedHostRequire = compile(hostModulesContext.handle, canonicalRequest('local loaded = require("nope") return loaded', hostModulesContext.profileDigest, hostModulesContext.packDigest));
-if (unlistedHostRequire.status !== 4 || !unlistedHostRequire.diagnostic.startsWith('ModuleNotInPackage: require("nope"): module not in package'))
+if (unlistedHostRequire.status !== 4 || !unlistedHostRequire.diagnostic.includes('require("nope"): module not in package [ModuleNotInPackage]'))
   throw new Error(`unlisted host-module require was not rejected: ${unlistedHostRequire.status}/${unlistedHostRequire.diagnostic}`);
 const collidingHostRequire = compile(hostModulesContext.handle, canonicalRequest([
   { name: "hash", source: "return 1" },
   { name: "main", source: 'local loaded = require("hash") return loaded' },
 ], hostModulesContext.profileDigest, hostModulesContext.packDigest, 0, 1));
-if (collidingHostRequire.status !== 4 || !collidingHostRequire.diagnostic.includes("HostModuleCollision") || !collidingHostRequire.diagnostic.includes("during hash"))
+if (collidingHostRequire.status !== 4 || !collidingHostRequire.diagnostic.includes("[HostModuleCollision") || !collidingHostRequire.diagnostic.includes('require("hash")'))
   throw new Error(`host-module collision was not rejected: ${collidingHostRequire.status}/${collidingHostRequire.diagnostic}`);
 if (api.luauc_v1_context_destroy(hostModulesContext.handle) !== 0) throw new Error("host-module context destroy failed");
 

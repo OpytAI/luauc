@@ -45,14 +45,18 @@ pub const i32_ge_u: u8 = 0x4f;
 pub const DispatchMode = enum { flat, paged };
 
 pub fn dispatchMode(case_count: u32, block_plus_cont: u32) Error!DispatchMode {
-    if (case_count > br_table_case_limit)
+    if (case_count > br_table_case_limit) {
+        diagnostics.recordMessage("ResourceLimit", "this function has {d} basic blocks and resume points and the limit is {d}. Split the function into smaller functions", .{ case_count, br_table_case_limit });
         return Error.ResourceLimit;
+    }
     return if (block_plus_cont > br_table_page_size) .paged else .flat;
 }
 
 pub fn checkFunctionBodyLimit(len: usize) Error!void {
-    if (len > function_body_limit)
+    if (len > function_body_limit) {
+        diagnostics.recordMessage("ResourceLimit", "this function compiles to {d} bytes of WebAssembly and the limit is {d} bytes. Split the function into smaller functions", .{ len, function_body_limit });
         return Error.ResourceLimit;
+    }
 }
 
 fn markUniformNumericRuns(
@@ -246,8 +250,10 @@ const LocalPools = struct {
             free.items.len -= 1;
             return index;
         }
-        if (self.next_local >= max_lowered_locals)
+        if (self.next_local >= max_lowered_locals) {
+            diagnostics.recordMessage("ResourceLimit", "this function needs more than {d} WebAssembly locals. Split the function into smaller functions", .{max_lowered_locals});
             return Error.ResourceLimit;
+        }
         const index = self.next_local;
         self.next_local += 1;
         try self.locals.append(self.allocator, .{ .count = 1, .value_type = value_type });
@@ -431,6 +437,26 @@ fn numberValueLocals(
     }
 }
 
+/// The source line where an IR block starts, or 0 when it is unknown.
+fn blockSourceLine(snapshot: snapshot_v1.Snapshot, function: snapshot_v1.IrFunction, block_id: u32) u32 {
+    const block = snapshot.irBlock(function, block_id) catch return 0;
+    if (block.isEmpty())
+        return 0;
+    return snapshot.instructionSourceLine(function, block.start);
+}
+
+/// Tells the diagnostics which function the backend is compiling: module, name and line.
+fn enterDiagnosticFunction(snapshot: snapshot_v1.Snapshot, function_id: u32) void {
+    const function = snapshot.irFunction(function_id) catch return diagnostics.enterFunction(function_id);
+    const proto = snapshot.proto(function.proto_id) catch return diagnostics.enterFunction(function_id);
+    diagnostics.enterNamedFunction(
+        function_id,
+        snapshot.protoSourceName(proto) catch null,
+        snapshot.protoDebugName(proto) catch null,
+        proto.line_defined,
+    );
+}
+
 /// True when the dispatcher has an arm for this block.
 fn blockHasArm(
     context: anytype,
@@ -585,7 +611,7 @@ fn lowerFunction(
     scalar_publish: backend_context.ScalarPublish,
     constant_array_helper: ?wasm.FunctionRef,
 ) Error!wasm.FunctionRef {
-    diagnostics.enterFunction(function_id);
+    enterDiagnosticFunction(snapshot, function_id);
     diagnostics.trace("lower");
     const function = try snapshot.irFunction(function_id);
     const proto = try snapshot.proto(function.proto_id);
@@ -834,7 +860,7 @@ fn lowerFunction(
         const block = try snapshot.irBlock(function, block_id);
         const arithmetic_fallback = if (block.kind == .fallback)
             admission.supportsArithmeticFallback(context, block) catch |err| {
-                diagnostics.recordBlock(@errorName(err), block_id);
+                diagnostics.recordBlock(@errorName(err), block_id, blockSourceLine(snapshot, function, block_id));
                 return err;
             }
         else
@@ -844,12 +870,12 @@ fn lowerFunction(
                 return Error.UnsupportedCommand;
         } else if (block.kind == .fallback) {
             const comparison_fallback = context.supportsComparisonFallback(block) catch |err| {
-                diagnostics.recordBlock(@errorName(err), block_id);
+                diagnostics.recordBlock(@errorName(err), block_id, blockSourceLine(snapshot, function, block_id));
                 return err;
             };
             const materialized_fallback = if (!comparison_fallback)
                 context.supportsMaterializedComparisonFallback(block) catch |err| {
-                    diagnostics.recordBlock(@errorName(err), block_id);
+                    diagnostics.recordBlock(@errorName(err), block_id, blockSourceLine(snapshot, function, block_id));
                     return err;
                 }
             else
@@ -929,7 +955,7 @@ fn lowerFunction(
     while (block_id < function.block_count) : (block_id += 1) {
         const block = try snapshot.irBlock(function, block_id);
         const emit_block = blockHasArm(&context, block_id, block, straight_inlined, forced_arms) catch |err| {
-            diagnostics.recordBlock(@errorName(err), block_id);
+            diagnostics.recordBlock(@errorName(err), block_id, blockSourceLine(snapshot, function, block_id));
             return err;
         };
         const straight_inlined_block = block_id < straight_inlined.len and straight_inlined[block_id];
@@ -992,7 +1018,7 @@ fn lowerFunction(
             .block => |id| {
                 const block = try snapshot.irBlock(function, id);
                 context.emitBlock(id, block) catch |err| {
-                    diagnostics.recordBlock(@errorName(err), id);
+                    diagnostics.recordBlock(@errorName(err), id, blockSourceLine(snapshot, function, id));
                     return err;
                 };
             },
@@ -1200,23 +1226,29 @@ fn reserveNamedFunction(
     return object.reserveFunction(symbol_name, imports.generated_type, wasm.symbol.visibility_hidden);
 }
 
+/// Maps a Luau bytecode function id to its snapshot proto id. Luau compiles a function in dead
+/// code (after an always-taken return) and gives it a bytecode id, but no live proto references
+/// it, so the snapshot omits it. Those ids stay `no_id`.
 fn buildProtoIdentityMap(allocator: std.mem.Allocator, snapshot: snapshot_v1.Snapshot) Error![]u32 {
-    const map = try allocator.alloc(u32, snapshot.header.proto_count);
-    errdefer allocator.free(map);
-    @memset(map, snapshot_v1.no_id);
-
+    var size: u32 = 0;
     var proto_id: u32 = 0;
     while (proto_id < snapshot.header.proto_count) : (proto_id += 1) {
         const proto = try snapshot.proto(proto_id);
-        if (proto.bytecode_id >= snapshot.header.proto_count or
-            proto.fun_id != proto.bytecode_id + 1 or
-            map[proto.bytecode_id] != snapshot_v1.no_id)
+        if (proto.bytecode_id >= snapshot_v1.max_bytecode_functions or proto.fun_id != proto.bytecode_id + 1)
+            return Error.InvalidProto;
+        size = @max(size, proto.bytecode_id + 1);
+    }
+    const map = try allocator.alloc(u32, size);
+    errdefer allocator.free(map);
+    @memset(map, snapshot_v1.no_id);
+
+    proto_id = 0;
+    while (proto_id < snapshot.header.proto_count) : (proto_id += 1) {
+        const proto = try snapshot.proto(proto_id);
+        if (map[proto.bytecode_id] != snapshot_v1.no_id)
             return Error.InvalidProto;
         map[proto.bytecode_id] = proto_id;
     }
-    for (map) |mapped_proto_id|
-        if (mapped_proto_id == snapshot_v1.no_id)
-            return Error.InvalidProto;
     return map;
 }
 
@@ -1474,7 +1506,7 @@ fn appendProtoCoverageMetadata(
     const byte_offset: u32 = @intCast(bytes.items.len);
     const function = try snapshot.irFunction(proto.id);
     if (function.proto_id != proto.id) {
-        diagnostics.enterFunction(proto.id);
+        enterDiagnosticFunction(snapshot, proto.id);
         diagnostics.recordPhase(@errorName(Error.UnsupportedControlFlow), "proto coverage identity");
         return Error.UnsupportedControlFlow;
     }
@@ -1493,7 +1525,7 @@ fn appendProtoCoverageMetadata(
         const pc = (try snapshot.irConstant(function, pc_operand.value)).uintValue() orelse
             return Error.InvalidOperandType;
         if (pc >= proto.code_count) {
-            diagnostics.enterFunction(proto.id);
+            enterDiagnosticFunction(snapshot, proto.id);
             diagnostics.recordPhase(@errorName(Error.UnsupportedControlFlow), "coverage pc");
             return Error.UnsupportedControlFlow;
         }
@@ -1505,6 +1537,132 @@ fn appendProtoCoverageMetadata(
         site_count = std.math.add(u32, site_count, 1) catch return Error.ResourceLimit;
     }
     return .{ .byte_offset = byte_offset, .site_count = site_count, .line_count = line_count };
+}
+
+/// Packs the debug blob. The format is in runtime/include/aot_runtime_v1.h. The search is greedy:
+/// a table maps the hash of four bytes to the last position that had them. The output depends
+/// only on the input, so a compile stays deterministic.
+fn packDebugBlob(allocator: std.mem.Allocator, raw: []const u8) Error![]u8 {
+    if (raw.len > 64 * 1024 * 1024)
+        return Error.ResourceLimit;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try appendDebugU32(allocator, &out, abi.aot_debug_packed_magic);
+    try appendDebugU32(allocator, &out, @intCast(raw.len));
+
+    const table_bits = 15;
+    const no_position = std.math.maxInt(u32);
+    const table = try allocator.alloc(u32, 1 << table_bits);
+    defer allocator.free(table);
+    @memset(table, no_position);
+
+    var position: usize = 0;
+    var literal_start: usize = 0;
+    while (position + 4 <= raw.len) {
+        const key = std.mem.readInt(u32, raw[position..][0..4], .little);
+        const slot = (key *% 2654435761) >> (32 - table_bits);
+        const candidate = table[slot];
+        table[slot] = @intCast(position);
+        var length: usize = 0;
+        if (candidate != no_position and position - candidate <= 65535) {
+            while (length < 131 and position + length < raw.len and raw[candidate + length] == raw[position + length])
+                length += 1;
+        }
+        if (length < 4) {
+            position += 1;
+            continue;
+        }
+        try appendDebugLiterals(allocator, &out, raw[literal_start..position]);
+        try out.append(allocator, @intCast(0x80 | (length - 4)));
+        const distance: u16 = @intCast(position - candidate);
+        try out.appendSlice(allocator, &.{ @truncate(distance), @truncate(distance >> 8) });
+        position += length;
+        literal_start = position;
+    }
+    try appendDebugLiterals(allocator, &out, raw[literal_start..]);
+    return out.toOwnedSlice(allocator);
+}
+
+fn appendDebugLiterals(allocator: std.mem.Allocator, out: *std.ArrayList(u8), literals: []const u8) Error!void {
+    var rest = literals;
+    while (rest.len != 0) {
+        const count = @min(rest.len, 128);
+        try out.append(allocator, @intCast(count - 1));
+        try out.appendSlice(allocator, rest[0..count]);
+        rest = rest[count..];
+    }
+}
+
+fn appendDebugU32(allocator: std.mem.Allocator, bytes: *std.ArrayList(u8), value: u32) Error!void {
+    var word: [4]u8 = undefined;
+    std.mem.writeInt(u32, &word, value, .little);
+    try bytes.appendSlice(allocator, &word);
+}
+
+fn appendDebugName(allocator: std.mem.Allocator, bytes: *std.ArrayList(u8), name: []const u8) Error!u32 {
+    const offset = std.math.cast(u32, bytes.items.len) orelse return Error.ResourceLimit;
+    // The runtime reads a C string. A name with an embedded NUL is cut there.
+    try bytes.appendSlice(allocator, name[0 .. std.mem.indexOfScalar(u8, name, 0) orelse name.len]);
+    try bytes.append(allocator, 0);
+    return offset;
+}
+
+/// Appends the debug record payload of one function: bytecode, a source line for each bytecode
+/// word, local names, upvalue names and the function name. The runtime resolves operand names
+/// from it when it builds an error message (third_party/luau/patches/0028).
+fn appendProtoDebugMetadata(
+    allocator: std.mem.Allocator,
+    snapshot: snapshot_v1.Snapshot,
+    proto: snapshot_v1.Proto,
+    global_id: u32,
+    bytes: *std.ArrayList(u8),
+) Error!void {
+    const code_offset = std.math.cast(u32, bytes.items.len) orelse return Error.ResourceLimit;
+    var pc: u32 = 0;
+    while (pc < proto.code_count) : (pc += 1)
+        try appendDebugU32(allocator, bytes, try snapshot.bytecodeWord(proto, pc));
+    const lines_offset = std.math.cast(u32, bytes.items.len) orelse return Error.ResourceLimit;
+    pc = 0;
+    while (pc < proto.code_count) : (pc += 1)
+        // A bytecode word without line information gets line 0. No error is ever on line 0.
+        try appendDebugU32(allocator, bytes, snapshot.sourceLine(proto, pc) catch 0);
+
+    const locals_offset = std.math.cast(u32, bytes.items.len) orelse return Error.ResourceLimit;
+    try bytes.appendNTimes(allocator, 0, std.math.mul(usize, proto.local_count, abi.aot_debug_local_size) catch return Error.ResourceLimit);
+    const upvalues_offset = std.math.cast(u32, bytes.items.len) orelse return Error.ResourceLimit;
+    try bytes.appendNTimes(allocator, 0, std.math.mul(usize, proto.upvalue_name_count, 4) catch return Error.ResourceLimit);
+
+    var index: u32 = 0;
+    while (index < proto.local_count) : (index += 1) {
+        const local = try snapshot.protoLocal(proto, index);
+        const name = if (local.name_string_id == snapshot_v1.no_id) "" else try snapshot.string(local.name_string_id);
+        const name_offset = try appendDebugName(allocator, bytes, name);
+        const at = locals_offset + index * abi.aot_debug_local_size;
+        writeU32(bytes.items, at, name_offset);
+        writeU32(bytes.items, at + 4, local.start_pc);
+        writeU32(bytes.items, at + 8, local.end_pc);
+        writeU32(bytes.items, at + 12, local.register);
+    }
+    index = 0;
+    while (index < proto.upvalue_name_count) : (index += 1) {
+        const name_id = try snapshot.protoUpvalueNameId(proto, index);
+        const name = if (name_id == snapshot_v1.no_id) "" else try snapshot.string(name_id);
+        writeU32(bytes.items, upvalues_offset + index * 4, try appendDebugName(allocator, bytes, name));
+    }
+    const name_offset = if (try snapshot.protoDebugName(proto)) |name| try appendDebugName(allocator, bytes, name) else 0;
+    while (bytes.items.len % 4 != 0)
+        try bytes.append(allocator, 0);
+
+    const record = abi.aot_debug_header_size + global_id * abi.aot_debug_proto_size;
+    writeU32(bytes.items, record + 0, code_offset);
+    writeU32(bytes.items, record + 4, proto.code_count);
+    writeU32(bytes.items, record + 8, lines_offset);
+    writeU32(bytes.items, record + 12, locals_offset);
+    writeU32(bytes.items, record + 16, proto.local_count);
+    writeU32(bytes.items, record + 20, upvalues_offset);
+    writeU32(bytes.items, record + 24, proto.upvalue_name_count);
+    writeU32(bytes.items, record + 28, name_offset);
+    writeU32(bytes.items, record + 32, proto.line_defined);
 }
 
 fn emitStaticPackageMetadata(
@@ -1544,6 +1702,18 @@ fn emitStaticPackageMetadata(
     var module_bytes = try allocator.alloc(u8, module_bytes_size);
     defer allocator.free(module_bytes);
     @memset(module_bytes, 0);
+
+    // Debug blob (LUAUC_AOT_DEBUG_V1). Only run-time error messages read it.
+    var debug_bytes: std.ArrayList(u8) = .empty;
+    defer debug_bytes.deinit(allocator);
+    const debug_table_size = std.math.add(
+        usize,
+        abi.aot_debug_header_size,
+        std.math.mul(usize, function_refs.len, abi.aot_debug_proto_size) catch return Error.ResourceLimit,
+    ) catch return Error.ResourceLimit;
+    try debug_bytes.appendNTimes(allocator, 0, debug_table_size);
+    writeU32(debug_bytes.items, 0, abi.aot_debug_magic);
+    writeU32(debug_bytes.items, 4, @intCast(function_refs.len));
 
     var module_id: u32 = 0;
     while (module_id < package.module_count) : (module_id += 1) {
@@ -1591,6 +1761,7 @@ fn emitStaticPackageMetadata(
             );
             writeU32(record, 80, coverage_spans[@intCast(global_id)].site_count);
             writeU32(record, 84, coverage_spans[@intCast(global_id)].line_count);
+            try appendProtoDebugMetadata(allocator, snapshot, proto, global_id, &debug_bytes);
         }
 
         const module_record_offset = std.math.mul(usize, @as(usize, @intCast(module_id)), aot_module_size) catch return Error.ResourceLimit;
@@ -1668,6 +1839,16 @@ fn emitStaticPackageMetadata(
         module_bytes,
     );
 
+    const packed_debug = try packDebugBlob(allocator, debug_bytes.items);
+    defer allocator.free(packed_debug);
+    const debug_data = try object.defineData(
+        ".rodata.luauc_runtime_v1_debug",
+        "luauc_runtime_v1_debug",
+        data_flags,
+        2,
+        packed_debug,
+    );
+
     var program_bytes = [_]u8{0} ** aot_program_size;
     writeU32(&program_bytes, 0, aot_abi_version);
     writeU32(&program_bytes, 4, aot_program_size);
@@ -1684,6 +1865,8 @@ fn emitStaticPackageMetadata(
     writeU32(&program_bytes, 56, modules.memory_offset);
     writeU32(&program_bytes, 60, package.module_count);
     writeU32(&program_bytes, 64, package.entry_module_id);
+    writeU32(&program_bytes, 68, debug_data.memory_offset);
+    writeU32(&program_bytes, 72, @intCast(packed_debug.len));
     const program = try object.defineData(
         ".rodata.luauc_runtime_v1_program",
         generated_program_symbol,
@@ -1742,6 +1925,7 @@ fn emitStaticPackageMetadata(
     }
     try object.relocateDataMemoryAddress(program, 40, protos, 0);
     try object.relocateDataMemoryAddress(program, 56, modules, 0);
+    try object.relocateDataMemoryAddress(program, 68, debug_data, 0);
 }
 
 fn validHostModuleBlobName(name: []const u8) bool {
@@ -1814,7 +1998,7 @@ pub fn buildStaticPackage(allocator: std.mem.Allocator, package_bytes: []const u
         var function_id: u32 = 0;
         while (function_id < snapshot.header.ir_function_count) : (function_id += 1) {
             const function = try snapshot.irFunction(function_id);
-            diagnostics.enterFunction(function_id);
+            enterDiagnosticFunction(snapshot, function_id);
             model.scanImportNeedsFor(snapshot, function, true, &needs, package, host_modules) catch |err| {
                 diagnostics.recordPhase(@errorName(err), "runtime import planning");
                 return err;

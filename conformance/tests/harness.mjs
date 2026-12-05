@@ -254,7 +254,7 @@ export function backendObject(snapshot, functionId) {
     ? new TextDecoder().decode(new Uint8Array(api.memory.buffer, diagnosticPointer, diagnosticSize))
     : "";
   if (status !== 0 || resultStatus !== 0 || !dataPointer || !dataSize)
-    throw new Error(`backend failed with ${status}/${resultStatus}: ${diagnostic}`);
+    throw new Error(`backend failed: ${diagnostic || `status ${status}/${resultStatus} without a diagnostic`}`);
   const object = Buffer.from(new Uint8Array(api.memory.buffer, dataPointer, dataSize));
   api.luauc_backend_v1_free(resultPointer);
   api.luauc_backend_v1_dealloc(resultPointer, 24);
@@ -1578,7 +1578,7 @@ export async function executeDynamicStringPackage() {
   const doLength = shape.instruction(2, 14);
   const fastEquality = shape.instruction(2, 26);
   const genericEquality = shape.instruction(2, 31);
-  if (snapshot.length !== 5174 || shape.protoCount !== 3 || shape.functionCount !== 3 ||
+  if (snapshot.length !== 5370 || shape.protoCount !== 3 || shape.functionCount !== 3 ||
       shape.instruction(1, 6).command !== 150 || concat.command !== 128 || concat.operandCount !== 2 ||
       concat.operand(0).kind !== 6 || concat.operand(0).value !== 4 || concat.constant(1).bits !== 3n ||
       concatLoad.command !== 7 || concatLoad.operand(0).value !== 4 || concatStore.command !== 20 ||
@@ -1586,7 +1586,7 @@ export async function executeDynamicStringPackage() {
       shape.instruction(1, 10).command !== 146 || length.command !== 98 || doLength.command !== 124 ||
       doLength.operand(0).value !== 1 || doLength.operand(1).value !== 2 || fastEquality.command !== 87 ||
       genericEquality.command !== 83 || shape.instruction(2, 39).command !== 155)
-    throw new Error(`${name}: pinned concat/length/equality IR shape changed`);
+    throw new Error(`${name}: pinned concat/length/equality IR shape changed (snapshot is ${snapshot.length} bytes)`);
 
   for (let functionId = 0; functionId < 3; functionId++) {
     try {
@@ -1629,7 +1629,7 @@ export async function executeGenericIterationPackage() {
   const loop = shape.instruction(2, 35);
   const fallbackMarker = shape.instruction(2, 36);
   const fallbackLoop = shape.instruction(2, 37);
-  if (snapshot.length !== 5453 || shape.protoCount !== 3 || shape.functionCount !== 3 ||
+  if (snapshot.length !== 5797 || shape.protoCount !== 3 || shape.functionCount !== 3 ||
       prep.command !== 169 || prep.operandCount !== 3 || prep.constant(0).bits !== 4n ||
       prep.operand(1).kind !== 6 || prep.operand(1).value !== 1 || prep.operand(2).value !== 2 ||
       marker.command !== 145 || loadTag.command !== 1 || loadTag.operand(0).kind !== 6 ||
@@ -1641,7 +1641,7 @@ export async function executeGenericIterationPackage() {
       fallbackMarker.command !== 150 || fallbackLoop.command !== 157 || fallbackLoop.operandCount !== 4 ||
       fallbackLoop.operand(0).value !== 1 || fallbackLoop.constant(1).bits !== 2n ||
       fallbackLoop.operand(2).value !== 1 || fallbackLoop.operand(3).value !== 6)
-    throw new Error(`${name}: pinned table-prep/generic-loop IR shape changed`);
+    throw new Error(`${name}: pinned table-prep/generic-loop IR shape changed (snapshot is ${snapshot.length} bytes)`);
 
   for (let functionId = 0; functionId < 3; functionId++) {
     try {
@@ -1709,7 +1709,7 @@ export async function executeGenericTablePackage() {
       prep.command !== 169 || prep.constant(0).bits !== 7n || prep.operand(1).value !== 4 ||
       loop.command !== 156 || loop.constant(1).bits !== 2n ||
       shape.instruction(2, 54).command !== 157 || shape.instruction(2, 56).command !== 155)
-    throw new Error(`${name}: pinned generic set/get/iteration IR shape changed`);
+    throw new Error(`${name}: pinned generic set/get/iteration IR shape changed (snapshot is ${snapshot.length} bytes)`);
 
   for (let functionId = 0; functionId < 3; functionId++) {
     try {
@@ -1912,7 +1912,7 @@ export async function executeMixedTablePackage() {
       equalityIndex.command !== 83 || equalityName.command !== 83 ||
       loop.command !== 156 || loop.constant(1).bits !== 2n || shape.instruction(2, 87).command !== 157 ||
       returned.command !== 155 || returned.operand(0).value !== 7 || returned.constant(1).bits !== 5n)
-    throw new Error(`${name}: pinned mixed set/get/delete/iteration IR shape changed`);
+    throw new Error(`${name}: pinned mixed set/get/delete/iteration IR shape changed (snapshot is ${snapshot.length} bytes)`);
 
   for (let functionId = 0; functionId < 3; functionId++) {
     try {
@@ -1991,7 +1991,7 @@ export async function executeGlobalStatePackage() {
       setFallback.command !== 161 || setFallback.constant(0).bits !== 5n ||
       setFallback.operand(1).value !== 3 || setFallback.operand(2).value !== 2 ||
       shape.instruction(1, 31).command !== 88 || shape.instruction(1, 31).operand(0).value !== 6)
-    throw new Error(`${name}: pinned decoded global get/set IR shape changed`);
+    throw new Error(`${name}: pinned decoded global get/set IR shape changed (snapshot is ${snapshot.length} bytes)`);
 
   for (let functionId = 0; functionId < 2; functionId++) {
     try {

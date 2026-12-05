@@ -260,7 +260,9 @@ pub fn matchInstructionCluster(ctx: anytype, instruction_id: u32) Error!?Cluster
         abi.ir_cmd_table_setnum => &.{2},
         .load_tvalue, .store_double => &.{3},
         .store_tvalue, .store_tag => &.{4},
-        .nop, abi.ir_cmd_barrier_table_forward => &.{ 3, 4, 5 },
+        .nop => &.{ 3, 4, 5 },
+        // The barrier of a split pointer store follows the store, which is at most six away.
+        abi.ir_cmd_barrier_table_forward => &.{ 3, 4, 5, 6, 7 },
         .store_split_tvalue => &.{ 3, 4, 5, 6 },
         else => &.{},
     };

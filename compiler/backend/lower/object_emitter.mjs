@@ -77,7 +77,7 @@ function compileBackend(snapshot) {
     ? new TextDecoder().decode(new Uint8Array(api.memory.buffer, diagnosticPointer, diagnosticSize))
     : "";
   if (status !== 0 || resultStatus !== 0 || !dataPointer || !dataSize)
-    throw new Error(`backend failed with ${status}/${resultStatus}: ${diagnostic}`);
+    throw new Error(`backend failed: ${diagnostic || `status ${status}/${resultStatus} without a diagnostic`}`);
   const object = Buffer.from(new Uint8Array(api.memory.buffer, dataPointer, dataSize));
   api.luauc_backend_v1_free(resultPointer);
   api.luauc_backend_v1_dealloc(resultPointer, 24);

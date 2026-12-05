@@ -8,8 +8,8 @@ const SOURCE_RECORD_SIZE: usize = 64;
 const ALLOWED_IMPORT_CEILING: u32 = 64;
 // Must match compiler/ir/frontend_identity_v1.zig frontend_contract_sha256.
 const FRONTEND_CONTRACT: [u8; 32] = [
-    0x0f, 0x8b, 0x05, 0xae, 0xdc, 0x5c, 0x9b, 0xe4, 0x80, 0x96, 0x50, 0x84, 0x60, 0x71, 0xb8, 0x6f,
-    0x4c, 0x2b, 0x96, 0x4e, 0x0a, 0x66, 0x20, 0xa0, 0x29, 0xa0, 0x37, 0x09, 0xdf, 0x7d, 0x68, 0x26,
+    0xd1, 0x38, 0x87, 0xc9, 0xbb, 0x60, 0x50, 0xf1, 0x34, 0x10, 0x0b, 0x82, 0x01, 0xb2, 0x80, 0xf1,
+    0xca, 0x16, 0x21, 0x2b, 0x0b, 0x0a, 0x40, 0xc4, 0x44, 0x4e, 0xc4, 0x9f, 0xb8, 0xf5, 0xdd, 0x02,
 ];
 
 #[derive(Clone)]
@@ -289,9 +289,18 @@ fn compile_package(
             if diagnostic_pointer != 0 && diagnostic_size != 0 {
                 memory.read(&store, diagnostic_pointer as usize, &mut diagnostic)?;
             }
+            let code = if status != 0 { status as u32 } else { get_u32(&result, 16) };
+            let stage = match code {
+                1 | 2 => "request",
+                3 => "parse",
+                4 => "lower",
+                5 => "link",
+                6 => "limit",
+                7 => "context",
+                _ => "unknown stage",
+            };
             bail!(
-                "compiler failed: {status}/{}: {}",
-                get_u32(&result, 16),
+                "compile failed ({stage}): {}",
                 String::from_utf8_lossy(&diagnostic)
             );
         }

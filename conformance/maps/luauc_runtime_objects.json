@@ -25,7 +25,7 @@
     "upstream_member_count": 34,
     "project_adapter_member_count": 1,
     "member_name_policy": "sorted Luau source index plus project adapter label",
-    "canonical_member_set_sha256": "28d9632f6d5ac3ed42fe5bc231ccc8830f6c07cd71e4b3e55fc8ac909c9373c6"
+    "canonical_member_set_sha256": "53b1d701866983dd16b4d1b0b99c3f47f9481ba912bec5583b8733d4ba2fa069"
   },
   "members": [
     {
@@ -50,7 +50,7 @@
       "name": "aot_runtime_wasm32_wasi_unit_11.o",
       "source": "VM/src/ldebug.cpp",
       "owner": "luau",
-      "sha256": "bad82ee3c80922a267fea1a148de1f72acca948953baee16f0868b60e92b3a81"
+      "sha256": "f7c41a787091bdcb1af64fa17349d26f5ca2b3e02a289c6997f41ad8b29cc29d"
     },
     {
       "name": "aot_runtime_wasm32_wasi_unit_12.o",
@@ -194,7 +194,7 @@
       "name": "aot_runtime_wasm32_wasi_unit_33.o",
       "source": "VM/src/lvmutils.cpp",
       "owner": "luau",
-      "sha256": "62b8fb701eaef32434d756ba4d29dc65f278967bc6c0161274f876ba326eac17"
+      "sha256": "8498ac8303fc5a98d54bdef6239a54c1074b7e783c96a8853a10bff519daa729"
     },
     {
       "name": "aot_runtime_wasm32_wasi_unit_4.o",
@@ -236,7 +236,7 @@
       "name": "runtime_call_frame_object.o",
       "source": "runtime/src/call_frame.cpp",
       "owner": "luauc",
-      "sha256": "218f07a2d2d1585a3c0469a853d5e79595a3c6797efa0139e91d3af9a84139ff"
+      "sha256": "700b6863b63955bcced5cdfaa05a5b315dcbc391c146ee321aab056590859f73"
     }
   ],
   "forbidden_members": [

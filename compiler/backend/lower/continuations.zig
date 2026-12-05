@@ -110,8 +110,10 @@ pub fn collectCallContinuations(allocator: std.mem.Allocator, context: Context) 
                     !try validateContinuationRegion(allocator, context, block_id, suffix_start, block.finish))
                     return continuationFailure(context, require.interrupt_id);
                 const continuation_id = std.math.cast(u32, continuations.items.len + 1) orelse return Error.ResourceLimit;
-                if (continuation_id > 4095)
+                if (continuation_id > 4095) {
+                    diagnostics.recordMessage("ResourceLimit", "this function has more than 4095 calls and other resume points. Split the function into smaller functions", .{});
                     return Error.ResourceLimit;
+                }
                 const dispatch_id = std.math.add(u32, context.function.block_count, continuation_id) catch
                     return Error.ResourceLimit;
                 try continuations.append(allocator, .{
@@ -203,8 +205,10 @@ pub fn collectCallContinuations(allocator: std.mem.Allocator, context: Context) 
                 break :blk .{ .generic_iteration = pattern };
             } else continue;
             const continuation_id = std.math.cast(u32, continuations.items.len + 1) orelse return Error.ResourceLimit;
-            if (continuation_id > 4095)
+            if (continuation_id > 4095) {
+                diagnostics.recordMessage("ResourceLimit", "this function has more than 4095 calls and other resume points. Split the function into smaller functions", .{});
                 return Error.ResourceLimit;
+            }
             const dispatch_id = std.math.add(u32, context.function.block_count, continuation_id) catch return Error.ResourceLimit;
             try continuations.append(allocator, .{
                 .instruction_id = instruction_id,
@@ -262,6 +266,7 @@ fn continuationFailure(context: Context, instruction_id: u32) Error {
         @errorName(Error.UnsupportedControlFlow),
         instruction_id,
         @intFromEnum(instruction_value.command),
+        context.snapshot.instructionSourceLine(context.function, instruction_id),
     );
     return Error.UnsupportedControlFlow;
 }

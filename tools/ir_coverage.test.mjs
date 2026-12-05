@@ -33,6 +33,18 @@ const checkedCoverage = loadJson(pathOf("LUAUC_IR_COVERAGE"));
 const checkedArms = loadJson(pathOf("LUAUC_GENERAL_ARMS"));
 const dispatchSource = readFileSync(pathOf("LUAUC_DISPATCH_ZIG"), "utf8");
 
+// Compile diagnostics print the IR command by name. The name table in diagnostics.zig must list
+// every command of the pinned Luau IR in value order.
+{
+  const diagnosticsSource = readFileSync(pathOf("LUAUC_DIAGNOSTICS_ZIG"), "utf8");
+  const table = diagnosticsSource.match(/pub const ir_command_names = \[_\]\[\]const u8\{([\s\S]*?)\n\};/);
+  if (!table) throw new Error("diagnostics.zig has no ir_command_names table");
+  const names = [...table[1].matchAll(/"([A-Z0-9_]+)"/g)].map((match) => match[1]);
+  const expected = Object.entries(forms.commands).sort((lhs, rhs) => lhs[1].value - rhs[1].value).map(([name]) => name);
+  if (names.length !== expected.length || names.some((name, value) => name !== expected[value]))
+    throw new Error(`diagnostics.zig ir_command_names drifted from ir_command_forms.json (${names.length}/${expected.length})`);
+}
+
 const generatedArms = generateGeneralArms(dispatchSource, forms, fixture);
 if (canonicalHashOf(generatedArms) !== canonicalHashOf(checkedArms)) {
   throw new Error("general_arms.json drifted from compiler/backend/emit/dispatch.zig");

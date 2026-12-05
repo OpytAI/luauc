@@ -406,10 +406,38 @@ pub noinline fn stringLengthPattern(self: anytype, instruction_id: u32) Error!?S
     }
     return .{ .source = source, .destination = destination, .materialize_tag = store_tag.command == .nop };
 }
+/// True when the last write to `source` in [start, finish) is a LOADK of a string constant.
+/// The optimizer drops the string CHECK_TAG in that case, for example string.len("abc").
+fn rangeHasStringConstantStore(self: anytype, source: u32, start: u32, finish: u32) Error!bool {
+    var cursor = finish;
+    while (cursor > start) : (cursor -= 1) {
+        const store_id = cursor - 1;
+        if (!try self.instructionWritesRegister(store_id, source))
+            continue;
+        const store = try self.instruction(store_id);
+        if (store.command != .store_tvalue or store.operand_count != 2)
+            return false;
+        const destination = try self.operand(store, 0);
+        const stored = try self.operand(store, 1);
+        if (destination.kind != .vm_reg or destination.value != source or stored.kind != .instruction or
+            stored.value >= store_id)
+            return false;
+        const load = try self.instruction(stored.value);
+        if (load.command != .load_tvalue or load.operand_count == 0)
+            return false;
+        const constant_operand = try self.operand(load, 0);
+        if (constant_operand.kind != .vm_const or constant_operand.value >= self.proto.vm_constant_count)
+            return false;
+        return (try self.snapshot.vmConstant(self.proto, constant_operand.value)).kind == .string;
+    }
+    return false;
+}
 pub fn hasPreservedStringGuard(self: anytype, source: u32, pointer_id: u32) Error!bool {
     const owner_id = self.plan.instructionBlock(pointer_id) orelse return false;
     const owner = try self.snapshot.irBlock(self.function, owner_id);
     if (try self.rangeHasPreservedStringGuard(source, owner.start, pointer_id))
+        return true;
+    if (try rangeHasStringConstantStore(self, source, owner.start, pointer_id))
         return true;
     if (owner.kind != .linearized or owner.use_count != 1)
         return false;

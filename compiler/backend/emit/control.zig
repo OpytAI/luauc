@@ -718,9 +718,31 @@ pub noinline fn emitCoverage(self: anytype, instruction_id: u32, instruction_val
     try self.body.i32Const(self.allocator, @intCast(site_id));
     try self.body.call(self.allocator, self.coverage_hit orelse return Error.UnsupportedCommand);
 }
+/// The optimizer proved that a guard always fails, for example a numeric for whose limit is a
+/// constant nil. It replaces the guard by an unconditional exit to the interpreter at `pc`.
+/// Strict AOT has no interpreter. The runtime helper of that bytecode instruction raises the error.
+fn emitUnconditionalExit(self: anytype, pc: u32) Error!void {
+    if (pc >= self.proto.code_count)
+        return Error.UnsupportedControlFlow;
+    const word = try self.snapshot.bytecodeWord(self.proto, pc);
+    if (@as(u8, @truncate(word)) != abi.lop_fornprep)
+        return Error.UnsupportedControlFlow;
+    const base_register = (word >> 8) & 0xff;
+    if (base_register > self.proto.max_stack_size or self.proto.max_stack_size - base_register < 3)
+        return Error.UnsupportedControlFlow;
+    try self.emitPcLocation(pc);
+    try self.body.localGet(self.allocator, 0);
+    try self.body.i32Const(self.allocator, @intCast(base_register));
+    try self.body.call(self.allocator, self.forn_prepare orelse return Error.UnsupportedCommand);
+    // The helper raises. A return from it means the proof and the registers disagree.
+    try self.emitStatusReturn(status_internal_error);
+}
 pub noinline fn emitJump(self: anytype, instruction_value: snapshot_v1.IrInstruction) Error!void {
     try self.requireOperandCount(instruction_value, 1);
-    const target = try self.requireDispatchTarget(try self.operand(instruction_value, 0));
+    const jump_target = try self.operand(instruction_value, 0);
+    if (jump_target.kind == .vm_exit)
+        return emitUnconditionalExit(self, jump_target.value);
+    const target = try self.requireDispatchTarget(jump_target);
     try self.body.i32Const(self.allocator, @intCast(target));
     try self.body.localSet(self.allocator, self.dispatch_local);
     try self.body.branch(self.allocator, self.loop_branch_depth);

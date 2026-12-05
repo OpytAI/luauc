@@ -91,7 +91,12 @@ pub const aot_coverage_site_size: u32 = 8;
 pub const aot_constant_size: u32 = 16;
 pub const aot_constant_item_size: u32 = 8;
 pub const aot_module_size: u32 = 56;
-pub const aot_program_size: u32 = 68;
+pub const aot_program_size: u32 = 76;
+pub const aot_debug_magic: u32 = 0x4742444c; // "LDBG"
+pub const aot_debug_packed_magic: u32 = 0x5a42444c; // "LDBZ"
+pub const aot_debug_header_size: u32 = 8;
+pub const aot_debug_proto_size: u32 = 40;
+pub const aot_debug_local_size: u32 = 16;
 pub const aot_proto_root_flag: u32 = 1;
 pub const aot_layout_sha256 = snapshot_v1.production_identity.layout.?;
 

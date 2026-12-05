@@ -807,6 +807,53 @@ fn splitNumberInsertFinish(self: anytype, cluster_start: u32) Error!?u32 {
     return cursor;
 }
 
+/// True when the instruction after the split store is the append's BARRIER_TABLE_FORWARD.
+fn splitInsertBarrier(self: anytype, cluster_start: u32, store_id: u32) Error!bool {
+    if (store_id + 1 >= self.function.instruction_count)
+        return false;
+    const barrier = try self.instruction(store_id + 1);
+    const length = try self.instruction(cluster_start);
+    if (barrier.command != ir_cmd_barrier_table_forward or barrier.operand_count != 3 or length.operand_count != 1)
+        return false;
+    return self.sameOperand(try self.operand(barrier, 0), try self.operand(length, 0));
+}
+
+/// True when `register` holds the pointer `value` with `tag` at `consumer_id`: the block stores
+/// the pointer and then the tag, and nothing writes the register afterwards.
+fn publishedPointerRegister(
+    self: anytype,
+    block: snapshot_v1.IrBlock,
+    value: snapshot_v1.IrOperand,
+    tag: u8,
+    register: u32,
+    consumer_id: u32,
+) Error!bool {
+    if (register >= self.proto.max_stack_size or block.isEmpty() or consumer_id < block.start or consumer_id > block.finish)
+        return false;
+    var published: ?u32 = null;
+    var instruction_id = block.start;
+    while (instruction_id + 1 < consumer_id) : (instruction_id += 1) {
+        const store = try self.instruction(instruction_id);
+        const store_tag = try self.instruction(instruction_id + 1);
+        if (store.command != .store_pointer or store.operand_count != 2 or
+            store_tag.command != .store_tag or store_tag.operand_count != 2)
+            continue;
+        const destination = try self.operand(store, 0);
+        const tag_destination = try self.operand(store_tag, 0);
+        const tag_operand = try self.operand(store_tag, 1);
+        if (destination.kind != .vm_reg or destination.value != register or
+            !self.sameOperand(destination, tag_destination) or !self.sameOperand(try self.operand(store, 1), value) or
+            tag_operand.kind != .constant or (try self.constant(tag_operand.value)).tagValue() != tag)
+            continue;
+        published = instruction_id + 1;
+    }
+    instruction_id = (published orelse return false) + 1;
+    while (instruction_id < consumer_id) : (instruction_id += 1)
+        if (try self.instructionWritesRegister(instruction_id, register))
+            return false;
+    return true;
+}
+
 /// The register that holds the second table.insert argument, from a guard that exits to the call.
 fn insertArgumentRegister(self: anytype, failure: snapshot_v1.IrOperand, table_register: u32) Error!?u32 {
     if (!try self.guardFailureIsBuiltin(failure, "table", "insert"))
@@ -856,9 +903,12 @@ pub noinline fn tableInsertAppendPatternAt(self: anytype, cluster_start: u32) Er
     const published = !loaded and try self.commandRangeMatches(cluster_start, &published_commands);
     const dynamic = loaded or published;
     const number = !dynamic and try self.commandRangeMatches(cluster_start, &number_commands);
-    const split_finish = if (!dynamic and !number) try splitNumberInsertFinish(self, cluster_start) else null;
-    if (!dynamic and !number and split_finish == null)
+    const split_store = if (!dynamic and !number) try splitNumberInsertFinish(self, cluster_start) else null;
+    if (!dynamic and !number and split_store == null)
         return null;
+    // A collectable split value (a fresh table) keeps its BARRIER_TABLE_FORWARD after the store.
+    const split_barrier = if (split_store) |store_id| try splitInsertBarrier(self, cluster_start, store_id) else false;
+    const split_finish: ?u32 = if (split_store) |store_id| store_id + @intFromBool(split_barrier) else null;
     const finish = split_finish orelse
         cluster_start + @as(u32, @intCast((if (dynamic) dynamic_commands.len else number_commands.len) - 1));
     var start = cluster_start;
@@ -910,8 +960,17 @@ pub noinline fn tableInsertAppendPatternAt(self: anytype, cluster_start: u32) Er
             return null;
         if (loaded) {
             const load = try self.instruction(cluster_start + 3);
-            if (load.operand_count != 1 or store_source.value != cluster_start + 3)
+            if (store_source.value != cluster_start + 3)
                 return null;
+            // A known-tag load carries a zero offset and the tag. It is the same register read.
+            if (load.operand_count == 3) {
+                const load_tag = try self.operand(load, 2);
+                if (!try self.intOperandEquals(try self.operand(load, 1), 0) or load_tag.kind != .constant or
+                    (try self.constant(load_tag.value)).tagValue() == null)
+                    return null;
+            } else if (load.operand_count != 1) {
+                return null;
+            }
             const source_operand = try self.operand(load, 0);
             if (source_operand.kind != barrier_source.kind or source_operand.value != barrier_source.value)
                 return null;
@@ -938,19 +997,39 @@ pub noinline fn tableInsertAppendPatternAt(self: anytype, cluster_start: u32) Er
                 return null;
             source = try self.vmRegisterIndex(barrier_source);
         }
-    } else if (split_finish != null) {
-        const store = try self.instruction(finish);
+    } else if (split_store) |store_id| {
+        const store = try self.instruction(store_id);
         if (store.operand_count != 3)
             return null;
         const store_destination = try self.operand(store, 0);
         const tag = try self.operand(store, 1);
         const value = try self.operand(store, 2);
         if (store_destination.kind != .instruction or store_destination.value != cluster_start + 2 or
-            tag.kind != .constant or value.kind != .instruction or
-            (try self.constant(tag.value)).tagValue() != lua_tag_number)
+            tag.kind != .constant or value.kind != .instruction)
             return null;
-        const owner = (try self.compilableOwnerBlock(finish)) orelse return null;
-        source = (try self.publishedNumberPayloadRegister(owner, value, finish)) orelse return null;
+        const tag_value = (try self.constant(tag.value)).tagValue() orelse return null;
+        const owner = (try self.compilableOwnerBlock(store_id)) orelse return null;
+        if (tag_value == lua_tag_number) {
+            if (split_barrier)
+                return null;
+            source = (try self.publishedNumberPayloadRegister(owner, value, store_id)) orelse return null;
+        } else {
+            // The value is a pointer the optimizer forwarded, for example NEW_TABLE or DUP_TABLE.
+            // The helper reads the argument register, so that register must hold the same
+            // pointer and tag. The barrier names the register.
+            if (!split_barrier)
+                return null;
+            const barrier = try self.instruction(finish);
+            const barrier_source = try self.operand(barrier, 1);
+            const barrier_tag = try self.operand(barrier, 2);
+            if (barrier_source.kind != .vm_reg or
+                (barrier_tag.kind != .undef and
+                    (barrier_tag.kind != .constant or (try self.constant(barrier_tag.value)).tagValue() != tag_value)))
+                return null;
+            if (!try publishedPointerRegister(self, owner, value, tag_value, barrier_source.value, store_id))
+                return null;
+            source = barrier_source.value;
+        }
     } else {
         const store = try self.instruction(cluster_start + 3);
         const store_tag = try self.instruction(cluster_start + 4);

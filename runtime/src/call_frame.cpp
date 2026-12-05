@@ -25,8 +25,49 @@
 #include <limits.h>
 #include <ctype.h>
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+
+extern "C" const unsigned char *luauc_runtime_v1_debug_record(lua_State *L, const Proto *proto,
+                                                             const unsigned char **blob);
+
+// Raises an error for a state that correct generated code never reaches: the runtime and the
+// compiled program disagree. The message says that luauc is at fault, not the program, and names
+// the function. luaG_runerror puts the module and the source line in front.
+[[noreturn]] LUA_PRINTF_ATTR(2, 3) static void aotFault(lua_State *L, const char *format, ...) {
+    char detail[256];
+    va_list arguments;
+    va_start(arguments, format);
+    vsnprintf(detail, sizeof(detail), format, arguments);
+    va_end(arguments);
+
+    char where[160];
+    where[0] = 0;
+    const CallInfo *frame = L ? L->ci : nullptr;
+    const Proto *proto = frame && isLua(frame) && ttisfunction(frame->func) && !clvalue(frame->func)->isC
+                             ? clvalue(frame->func)->l.p
+                             : nullptr;
+    if (proto) {
+        const unsigned char *blob = nullptr;
+        const unsigned char *record = luauc_runtime_v1_debug_record(L, proto, &blob);
+        uint32_t nameOffset = 0;
+        uint32_t lineDefined = 0;
+        if (record) {
+            memcpy(&nameOffset, record + 28, sizeof(nameOffset));
+            memcpy(&lineDefined, record + 32, sizeof(lineDefined));
+        }
+        if (record && nameOffset != 0)
+            snprintf(where, sizeof(where), " in function '%s'", reinterpret_cast<const char *>(blob + nameOffset));
+        else if (record && lineDefined > 1)
+            snprintf(where, sizeof(where), " in the function defined at line %u", lineDefined);
+        else
+            snprintf(where, sizeof(where), " in compiled function %u", unsigned(proto->funid));
+    }
+    luaG_runerror(L, "luauc internal error%s: %s. This is a fault of luauc, not an error in the program",
+                  where, detail);
+}
 
 static_assert(LUAUC_RUNTIME_V1_MULTRET == LUA_MULTRET, "Luau MULTRET sentinel drift");
 static_assert(sizeof(TValue) == 16, "strict AOT TValue layout mismatch");
@@ -195,13 +236,13 @@ int luau_precall(lua_State *L, StkId func, int nresults) {
         Proto *p = ccl->l.p;
 
         if (p->code != nullptr || p->codeentry != nullptr || p->sizecode != 0)
-            luaG_runerror(L, "strict AOT runtime rejected a bytecode-bearing Luau closure");
+            aotFault(L, "runtime rejected a bytecode-bearing Luau closure");
 
         if (p->execdata == nullptr)
-            luaG_runerror(L, "strict AOT runtime has no compiled entry for Luau closure");
+            aotFault(L, "runtime has no compiled entry for Luau closure");
 
         if (p->source == nullptr)
-            luaG_runerror(L, "strict AOT runtime has no source metadata for Luau closure");
+            aotFault(L, "runtime has no source metadata for Luau closure");
     }
 
     CallInfo *ci = incr_ci(L);
@@ -437,19 +478,19 @@ static void configurePinnedRuntimeFlags(lua_State *L) {
 static Proto *activeAotFrameProto(lua_State *L, const char *operation) {
     if (!L || !L->ci || L->ci <= L->base_ci || !isLua(L->ci) ||
         !(L->ci->flags & LUA_CALLINFO_NATIVE))
-        luaG_runerror(L, "strict AOT %s requires an active native Luau frame", operation);
+        aotFault(L, "%s requires an active native Luau frame", operation);
 
     Closure *closure = clvalue(L->ci->func);
     Proto *proto = closure->l.p;
     const LuaucRuntimeProtoV1 *metadata =
         proto ? static_cast<const LuaucRuntimeProtoV1 *>(proto->execdata) : nullptr;
     if (!rememberValidAotProto(proto, metadata))
-        luaG_runerror(L, "strict AOT %s rejected invalid frame metadata", operation);
+        aotFault(L, "%s rejected invalid frame metadata", operation);
     if (proto->maxstacksize != metadata->max_stack_size ||
         proto->numparams != metadata->num_params || proto->nups != metadata->nups ||
         proto->is_vararg != metadata->is_vararg || closure->stacksize != proto->maxstacksize ||
         closure->nupvalues != metadata->nups)
-        luaG_runerror(L, "strict AOT %s rejected inconsistent frame metadata", operation);
+        aotFault(L, "%s rejected inconsistent frame metadata", operation);
     return proto;
 }
 
@@ -460,7 +501,7 @@ static void validateActiveAotEntry(lua_State *L, const LuaucRuntimeProtoV1 *expe
     const LuaucRuntimeProtoV1 *metadata = static_cast<const LuaucRuntimeProtoV1 *>(proto->execdata);
     if (metadata != expectedMetadata || L->base != ci->base || ci->top < ci->base ||
         ci->top > L->stack_last)
-        luaG_runerror(L, "strict AOT %s rejected inconsistent entry frame state", operation);
+        aotFault(L, "%s rejected inconsistent entry frame state", operation);
 
     // A continuation enters from ldo.cpp::resume_continue without another luau_precall. Its top is
     // semantic state: yielded CALL results, iterator results, or explicit resume values can occupy
@@ -468,7 +509,7 @@ static void validateActiveAotEntry(lua_State *L, const LuaucRuntimeProtoV1 *expe
     // generated continuation owns any opcode-specific adjustment.
     if (aotContinuationId(ci) != 0) {
         if (L->top < ci->base || L->top > L->stack_last)
-            luaG_runerror(L, "strict AOT %s rejected an invalid continuation top", operation);
+            aotFault(L, "%s rejected an invalid continuation top", operation);
         return;
     }
 
@@ -476,7 +517,7 @@ static void validateActiveAotEntry(lua_State *L, const LuaucRuntimeProtoV1 *expe
     // published ci->top. Validate that invariant instead of fabricating it here.
     if (!proto->is_vararg) {
         if (L->top != ci->top)
-            luaG_runerror(L, "strict AOT %s rejected an incomplete fixed-arity frame", operation);
+            aotFault(L, "%s rejected an incomplete fixed-arity frame", operation);
         return;
     }
 
@@ -486,17 +527,17 @@ static void validateActiveAotEntry(lua_State *L, const LuaucRuntimeProtoV1 *expe
     // resumed result top regardless of whether relocation happened to leave base == func + 1.
     if (ci->base == ci->func + 1) {
         if (L->top < ci->base + proto->numparams || L->top > ci->top)
-            luaG_runerror(L, "strict AOT %s rejected an unprepared variadic frame", operation);
+            aotFault(L, "%s rejected an unprepared variadic frame", operation);
         return;
     }
-    luaG_runerror(L, "strict AOT %s rejected a prepared variadic frame without a continuation",
+    aotFault(L, "%s rejected a prepared variadic frame without a continuation",
                   operation);
 }
 
 static TValue *activeAotRegister(lua_State *L, Proto *proto, uint32_t index,
                                  const char *operation) {
     if (index >= proto->maxstacksize)
-        luaG_runerror(L, "strict AOT %s register is outside the compiled frame", operation);
+        aotFault(L, "%s register is outside the compiled frame", operation);
     return L->base + index;
 }
 
@@ -505,7 +546,7 @@ static const TValue *activeAotValueOperand(lua_State *L, Proto *proto, uint32_t 
     if ((encoded & LUAUC_AOT_OPERAND_V1_CONSTANT_FLAG) == 0) {
         TValue *value = activeAotRegister(L, proto, encoded, operation);
         if (value >= L->top)
-            luaG_runerror(L, "strict AOT %s requires a published live register operand", operation);
+            aotFault(L, "%s requires a published live register operand", operation);
         return value;
     }
 
@@ -513,13 +554,13 @@ static const TValue *activeAotValueOperand(lua_State *L, Proto *proto, uint32_t 
     const LuaucRuntimeProtoV1 *metadata = static_cast<const LuaucRuntimeProtoV1 *>(proto->execdata);
     if (proto->sizek < 0 || uint32_t(proto->sizek) != metadata->constant_count ||
         (proto->k == nullptr) != (proto->sizek == 0) || constantId >= uint32_t(proto->sizek))
-        luaG_runerror(L, "strict AOT %s rejected constant operand %u", operation, constantId);
+        aotFault(L, "%s rejected constant operand %u", operation, constantId);
 
     // CLOSURE/CLASS_SHAPE records stay nil. IMPORT records are filled at load, matching the
     // pinned loader, but this operand path still rejects that metadata kind. TABLE records are
     // templates consumed only by DUP_TABLE. An unmaterialized record cannot masquerade as nil.
     if (!materializableScalarConstantKind(metadata->constants[constantId].kind))
-        luaG_runerror(L, "strict AOT %s rejected non-scalar constant operand %u", operation,
+        aotFault(L, "%s rejected non-scalar constant operand %u", operation,
                       constantId);
     return &proto->k[constantId];
 }
@@ -528,11 +569,11 @@ static LuaTable *activeAotTable(lua_State *L, Proto *proto, uint32_t tableRegist
                                 const char *operation) {
     TValue *value = activeAotRegister(L, proto, tableRegister, operation);
     if (!ttistable(value))
-        luaG_runerror(L, "strict AOT %s requires a table value", operation);
+        aotFault(L, "%s requires a table value", operation);
 
     LuaTable *table = hvalue(value);
     if (write && table->readonly)
-        luaG_runerror(L, "strict AOT %s rejected a readonly table", operation);
+        aotFault(L, "%s rejected a readonly table", operation);
     return table;
 }
 
@@ -540,14 +581,14 @@ static LuaTable *activeAotPlainTable(lua_State *L, Proto *proto, uint32_t tableR
                                      const char *operation) {
     LuaTable *table = activeAotTable(L, proto, tableRegister, write, operation);
     if (table->metatable)
-        luaG_runerror(L, "strict AOT %s rejected a table with a metatable", operation);
+        aotFault(L, "%s rejected a table with a metatable", operation);
     return table;
 }
 
 static TString *activeAotStringKey(lua_State *L, const char *keyPointer, size_t keyLength,
                                    const char *operation) {
     if (!keyPointer || keyLength > MAXSSIZE)
-        luaG_runerror(L, "strict AOT %s rejected invalid string key bytes", operation);
+        aotFault(L, "%s rejected invalid string key bytes", operation);
     return luaS_newlstr(L, keyPointer, keyLength);
 }
 
@@ -559,11 +600,11 @@ extern "C" uint32_t luauc_runtime_v1_builtin_type_error(lua_State *L, const char
     if (!builtinName || builtinNameLength == 0 || builtinNameLength > 64 ||
         memchr(builtinName, '\0', builtinNameLength) != nullptr || argumentIndex == 0 ||
         expectedTag >= LUA_T_COUNT)
-        luaG_runerror(L, "strict AOT builtin argument type error rejected its metadata");
+        aotFault(L, "builtin argument type error rejected its metadata");
 
     TValue *source = activeAotRegister(L, proto, sourceRegister, "builtin argument type error");
     if (source >= L->top)
-        luaG_runerror(L, "strict AOT builtin argument type error requires a published register");
+        aotFault(L, "builtin argument type error requires a published register");
 
     if (ttype(source) == int(expectedTag))
         return 1;
@@ -582,12 +623,12 @@ extern "C" double luauc_runtime_v1_builtin_number(lua_State *L, uint32_t sourceR
     Proto *proto = activeAotFrameProto(L, "builtin numeric argument");
     TValue *source = activeAotRegister(L, proto, sourceRegister, "builtin numeric argument");
     if (source >= L->top)
-        luaG_runerror(L, "strict AOT builtin numeric argument requires a published register");
+        aotFault(L, "builtin numeric argument requires a published register");
 
     TValue converted;
     const TValue *number = luaV_tonumber(source, &converted);
     if (!number)
-        luaG_runerror(L, "strict AOT builtin numeric argument was not convertible");
+        aotFault(L, "builtin numeric argument was not convertible");
     return nvalue(number);
 }
 
@@ -598,30 +639,30 @@ extern "C" void luauc_runtime_v1_buffer_bounds_error(lua_State *L) {
 
 extern "C" void luauc_runtime_v1_set_location(lua_State *L, uint32_t line) {
     if (!L || !L->ci || !isLua(L->ci) || !(L->ci->flags & LUA_CALLINFO_NATIVE))
-        luaG_runerror(L, "strict AOT location update requires an active native Luau frame");
+        aotFault(L, "location update requires an active native Luau frame");
 
     Closure *closure = clvalue(L->ci->func);
     const LuaucRuntimeProtoV1 *metadata =
         closure->l.p ? static_cast<const LuaucRuntimeProtoV1 *>(closure->l.p->execdata) : nullptr;
     if (!rememberValidAotProto(closure->l.p, metadata))
-        luaG_runerror(L, "strict AOT location update rejected invalid frame metadata");
+        aotFault(L, "location update rejected invalid frame metadata");
     if (line > LUA_CALLINFO_AOT_LINE_MASK)
-        luaG_runerror(L, "strict AOT location update rejected line %u", line);
+        aotFault(L, "location update rejected line %u", line);
 
     L->ci->aotstate = (L->ci->aotstate & ~LUA_CALLINFO_AOT_LINE_MASK) | line;
 }
 
 extern "C" uint32_t luauc_runtime_v1_exchange_continuation(lua_State *L, uint32_t next) {
     if (!L || !L->ci || !isLua(L->ci) || !(L->ci->flags & LUA_CALLINFO_NATIVE))
-        luaG_runerror(L, "strict AOT continuation exchange requires an active native Luau frame");
+        aotFault(L, "continuation exchange requires an active native Luau frame");
 
     Closure *closure = clvalue(L->ci->func);
     const LuaucRuntimeProtoV1 *metadata =
         closure->l.p ? static_cast<const LuaucRuntimeProtoV1 *>(closure->l.p->execdata) : nullptr;
     if (!rememberValidAotProto(closure->l.p, metadata))
-        luaG_runerror(L, "strict AOT continuation exchange rejected invalid frame metadata");
+        aotFault(L, "continuation exchange rejected invalid frame metadata");
     if (next > LUA_CALLINFO_AOT_CONTINUATION_MASK)
-        luaG_runerror(L, "strict AOT continuation exchange rejected ID %u", next);
+        aotFault(L, "continuation exchange rejected ID %u", next);
 
     const uint32_t previous = (L->ci->aotstate >> LUA_CALLINFO_AOT_CONTINUATION_SHIFT) &
                               LUA_CALLINFO_AOT_CONTINUATION_MASK;
@@ -635,10 +676,10 @@ static void newAotTable(lua_State *L, uint32_t destinationRegister, uint32_t arr
     Proto *proto = activeAotFrameProto(L, "table allocation");
     TValue *destination = activeAotRegister(L, proto, destinationRegister, "table allocation");
     if (arrayCount > INT_MAX || nodeCount > INT_MAX)
-        luaG_runerror(L, "strict AOT table allocation rejected array/hash sizes %u/%u", arrayCount,
+        aotFault(L, "table allocation rejected array/hash sizes %u/%u", arrayCount,
                       nodeCount);
     if (destination >= L->top)
-        luaG_runerror(L, "strict AOT table allocation destination is outside the live stack");
+        aotFault(L, "table allocation destination is outside the live stack");
 
     // Generated execution enters through a thread barrier, but repeat it here so this allocation
     // also remains correct if a preceding GC step has blackened the active thread. luaH_new does
@@ -673,7 +714,7 @@ extern "C" void luauc_runtime_v1_coverage_hit(lua_State *L, uint32_t siteId) {
     const LuaucRuntimeProtoV1 *metadata =
         static_cast<const LuaucRuntimeProtoV1 *>(proto->execdata);
     if (siteId >= metadata->coverage_site_count || !proto->userdata)
-        luaG_runerror(L, "strict AOT coverage update rejected invalid site metadata");
+        aotFault(L, "coverage update rejected invalid site metadata");
     AotCoverageRecord &record = static_cast<AotCoverageRecord *>(proto->userdata)[siteId];
     if (record.hits < AOT_COVERAGE_MAX_HITS)
         ++record.hits;
@@ -684,13 +725,13 @@ extern "C" void luauc_runtime_v1_dup_table(lua_State *L, uint32_t destinationReg
     Proto *proto = activeAotFrameProto(L, "table template clone");
     TValue *destination = activeAotRegister(L, proto, destinationRegister, "table template clone");
     if (destination >= L->top)
-        luaG_runerror(L, "strict AOT table template clone requires a live destination");
+        aotFault(L, "table template clone requires a live destination");
     if (constantId >= uint32_t(proto->sizek) || !ttistable(&proto->k[constantId]))
-        luaG_runerror(L, "strict AOT table template clone rejected constant %u", constantId);
+        aotFault(L, "table template clone rejected constant %u", constantId);
 
     LuaTable *prototype = hvalue(&proto->k[constantId]);
     if (prototype->metatable)
-        luaG_runerror(L, "strict AOT table template clone rejected a metatable");
+        aotFault(L, "table template clone rejected a metatable");
 
     // Proto::k roots the immutable template throughout allocation. DUP_TABLE only allocates and
     // publishes; a distinct CHECK_GC IR command owns any collector assist.
@@ -705,10 +746,10 @@ extern "C" void luauc_runtime_v1_load_constant(lua_State *L, uint32_t destinatio
     const LuaucRuntimeProtoV1 *metadata = static_cast<const LuaucRuntimeProtoV1 *>(proto->execdata);
     TValue *destination = activeAotRegister(L, proto, destinationRegister, "constant load");
     if (destination >= L->top)
-        luaG_runerror(L, "strict AOT constant load requires a live destination");
+        aotFault(L, "constant load requires a live destination");
     if (proto->sizek < 0 || uint32_t(proto->sizek) != metadata->constant_count ||
         (proto->k == nullptr) != (proto->sizek == 0) || constantId >= uint32_t(proto->sizek))
-        luaG_runerror(L, "strict AOT constant load rejected constant %u", constantId);
+        aotFault(L, "constant load rejected constant %u", constantId);
 
     // Proto::k is traced through the active closure's Proto. Gray the active thread before
     // publishing a possibly collectable constant into its stack, then perform the real TValue
@@ -756,11 +797,11 @@ extern "C" void luauc_runtime_v1_table_insert_append(lua_State *L, uint32_t tabl
     TValue *tableValue = activeAotRegister(L, proto, tableRegister, "table.insert append");
     TValue *source = activeAotRegister(L, proto, sourceRegister, "table.insert append");
     if (tableValue >= L->top || source >= L->top)
-        luaG_runerror(L, "strict AOT table.insert append requires published live registers");
+        aotFault(L, "table.insert append requires published live registers");
 
     const int length = luaH_getn(table);
     if (length == INT_MAX)
-        luaG_runerror(L, "strict AOT table.insert append overflow");
+        luaG_runerror(L, "table.insert: the table already has the largest supported number of elements");
 
     // luaH_setnum owns real array growth/hash fallback. The source stays rooted in the frame, but
     // growth can invalidate transient table storage, so recompute its stack address afterward.
@@ -777,7 +818,7 @@ extern "C" void luauc_runtime_v1_table_set_string(lua_State *L, uint32_t tableRe
     TValue *tableValue = activeAotRegister(L, proto, tableRegister, "string table set");
     TValue *source = activeAotRegister(L, proto, sourceRegister, "string table set");
     if (tableValue >= L->top || source >= L->top)
-        luaG_runerror(L, "strict AOT string table set requires published live registers");
+        aotFault(L, "string table set requires published live registers");
 
     // Linked literal bytes are not a collector root. Reserve a temporary stack slot before
     // interning, publish the TString there, and reload every register after luaD_checkstack because
@@ -806,7 +847,7 @@ extern "C" void luauc_runtime_v1_table_get_string(lua_State *L, uint32_t destina
     TValue *destination = activeAotRegister(L, proto, destinationRegister, "string table get");
     TValue *tableValue = activeAotRegister(L, proto, tableRegister, "string table get");
     if (destination >= L->top || tableValue >= L->top)
-        luaG_runerror(L, "strict AOT string table get requires published live registers");
+        aotFault(L, "string table get requires published live registers");
 
     // Root the decoded literal exactly as for SETTABLEKS. Destination/receiver overlap is valid:
     // luaV_gettable performs the primitive lookup before publication and callTMres copies the
@@ -831,20 +872,20 @@ extern "C" void luauc_runtime_v1_namecall_plain(lua_State *L, uint32_t destinati
                                               uint32_t sourceRegister, uint32_t keyIndex) {
     Proto *proto = activeAotFrameProto(L, "namecall");
     if (destinationRegister == UINT32_MAX)
-        luaG_runerror(L, "strict AOT namecall destination pair overflow");
+        aotFault(L, "namecall destination pair overflow");
 
     TValue *destination = activeAotRegister(L, proto, destinationRegister, "namecall");
     TValue *receiverDestination = activeAotRegister(L, proto, destinationRegister + 1, "namecall");
     TValue *source = activeAotRegister(L, proto, sourceRegister, "namecall");
     if (destination >= L->top || receiverDestination >= L->top || source >= L->top)
-        luaG_runerror(L, "strict AOT namecall requires published live registers");
+        aotFault(L, "namecall requires published live registers");
 
     if (keyIndex > LUAUC_AOT_OPERAND_V1_INDEX_MASK)
-        luaG_runerror(L, "strict AOT namecall rejected key index");
+        aotFault(L, "namecall rejected key index");
     TValue *keyValue = const_cast<TValue *>(activeAotValueOperand(
         L, proto, LUAUC_AOT_OPERAND_V1_CONSTANT_FLAG | keyIndex, "namecall"));
     if (!ttisstring(keyValue))
-        luaG_runerror(L, "strict AOT namecall requires a string constant");
+        aotFault(L, "namecall requires a string constant");
     TString *key = tsvalue(keyValue);
 
     if (ttistable(source)) {
@@ -900,7 +941,9 @@ extern "C" void luauc_runtime_v1_namecall_plain(lua_State *L, uint32_t destinati
         setobj2s(L, destination, namecall);
         L->namecall = key;
     } else {
-        luaV_gettable(L, rootedReceiver, keyValue, destination);
+        // Index the receiver copy in the frame register (A + 1), as the interpreter indexes its
+        // register operand. An index error can then name the receiver.
+        luaV_gettable(L, receiverDestination, keyValue, destination);
         destination = L->base + destinationRegister;
         receiverDestination = destination + 1;
         if (ttisnil(destination))
@@ -986,7 +1029,7 @@ extern "C" void luauc_runtime_v1_table_set(lua_State *L, uint32_t tableRegister,
         const_cast<TValue *>(activeAotValueOperand(L, proto, keyOperand, "generic table set"));
     TValue *sourceValue = activeAotRegister(L, proto, sourceRegister, "generic table set");
     if (tableValue >= L->top || sourceValue >= L->top)
-        luaG_runerror(L, "strict AOT generic table set requires published live registers");
+        aotFault(L, "generic table set requires published live registers");
 
     // Number keys on a plain table publish through luaH_setnum. Every other key, a nil
     // source, a metatable, or a readonly table uses luaV_settable, which owns deletion,
@@ -1008,7 +1051,7 @@ extern "C" void luauc_runtime_v1_table_get(lua_State *L, uint32_t destinationReg
     TValue *keyValue =
         const_cast<TValue *>(activeAotValueOperand(L, proto, keyOperand, "generic table get"));
     if (destination >= L->top || tableValue >= L->top)
-        luaG_runerror(L, "strict AOT generic table get requires published live registers");
+        aotFault(L, "generic table get requires published live registers");
 
     if (ttistable(tableValue) && !hvalue(tableValue)->metatable) {
         const TValue *value = luaH_get(hvalue(tableValue), keyValue);
@@ -1030,7 +1073,7 @@ extern "C" void luauc_runtime_v1_table_set_number(lua_State *L, uint32_t tableRe
     TValue *tableValue = activeAotRegister(L, proto, tableRegister, "numeric-key table set");
     TValue *sourceValue = activeAotRegister(L, proto, sourceRegister, "numeric-key table set");
     if (tableValue >= L->top || sourceValue >= L->top)
-        luaG_runerror(L, "strict AOT numeric-key table set requires published live registers");
+        aotFault(L, "numeric-key table set requires published live registers");
     if (publishPlainNumericSet(L, tableValue, key, sourceRegister))
         return;
     TValue keyValue;
@@ -1044,7 +1087,7 @@ extern "C" void luauc_runtime_v1_table_get_number(lua_State *L, uint32_t destina
     TValue *destination = activeAotRegister(L, proto, destinationRegister, "numeric-key table get");
     TValue *tableValue = activeAotRegister(L, proto, tableRegister, "numeric-key table get");
     if (destination >= L->top || tableValue >= L->top)
-        luaG_runerror(L, "strict AOT numeric-key table get requires published live registers");
+        aotFault(L, "numeric-key table get requires published live registers");
     TValue keyValue;
     setnvalue(&keyValue, key);
     luaV_gettable(L, tableValue, &keyValue, destination);
@@ -1057,7 +1100,7 @@ extern "C" uint32_t luauc_runtime_v1_table_array_set(lua_State *L, uint32_t tabl
     TValue *tableValue = activeAotRegister(L, proto, tableRegister, "direct numeric table set");
     TValue *sourceValue = activeAotRegister(L, proto, sourceRegister, "direct numeric table set");
     if (tableValue >= L->top || sourceValue >= L->top)
-        luaG_runerror(L, "strict AOT direct numeric table set requires live registers");
+        aotFault(L, "direct numeric table set requires live registers");
 
     // Every eligibility failure is transactional: generated code can invoke the generic helper
     // with the original numeric key and observe ordinary Luau growth, hash, or error semantics.
@@ -1081,7 +1124,7 @@ extern "C" uint32_t luauc_runtime_v1_table_array_get(lua_State *L, uint32_t dest
         activeAotRegister(L, proto, destinationRegister, "direct numeric table get");
     TValue *tableValue = activeAotRegister(L, proto, tableRegister, "direct numeric table get");
     if (destination >= L->top || tableValue >= L->top)
-        luaG_runerror(L, "strict AOT direct numeric table get requires live registers");
+        aotFault(L, "direct numeric table get requires live registers");
 
     if (!ttistable(tableValue))
         return 0;
@@ -1098,12 +1141,12 @@ extern "C" void luauc_runtime_v1_get_global(lua_State *L, uint32_t destinationRe
     Proto *proto = activeAotFrameProto(L, "global get");
     TValue *destination = activeAotRegister(L, proto, destinationRegister, "global get");
     if (destination >= L->top)
-        luaG_runerror(L, "strict AOT global get requires a published live destination");
+        aotFault(L, "global get requires a published live destination");
 
     Closure *closure = clvalue(L->ci->func);
     LuaTable *environment = closure->env;
     if (!environment)
-        luaG_runerror(L, "strict AOT global get requires a closure environment");
+        aotFault(L, "global get requires a closure environment");
 
     // Unlike bytecode constants, decoded object bytes are not already a GC root. Reserve a
     // temporary stack slot before interning, then publish the TString there before any subsequent
@@ -1134,15 +1177,15 @@ extern "C" void luauc_runtime_v1_get_global_constant(lua_State *L, uint32_t dest
     Proto *proto = activeAotFrameProto(L, "constant global get");
     TValue *destination = activeAotRegister(L, proto, destinationRegister, "constant global get");
     if (destination >= L->top || keyConstant > LUAUC_AOT_OPERAND_V1_INDEX_MASK)
-        luaG_runerror(L, "strict AOT constant global get rejected its operands");
+        aotFault(L, "constant global get rejected its operands");
     const TValue *key = activeAotValueOperand(
         L, proto, LUAUC_AOT_OPERAND_V1_CONSTANT_FLAG | keyConstant, "constant global get");
     if (!ttisstring(key))
-        luaG_runerror(L, "strict AOT constant global get requires a string key");
+        aotFault(L, "constant global get requires a string key");
 
     LuaTable *environment = clvalue(L->ci->func)->env;
     if (!environment)
-        luaG_runerror(L, "strict AOT constant global get requires a closure environment");
+        aotFault(L, "constant global get requires a closure environment");
     if (!environment->metatable) {
         setobj2s(L, destination, luaH_getstr(environment, tsvalue(key)));
         return;
@@ -1158,12 +1201,12 @@ extern "C" void luauc_runtime_v1_set_global(lua_State *L, uint32_t sourceRegiste
     Proto *proto = activeAotFrameProto(L, "global set");
     TValue *source = activeAotRegister(L, proto, sourceRegister, "global set");
     if (source >= L->top)
-        luaG_runerror(L, "strict AOT global set requires a published live source");
+        aotFault(L, "global set requires a published live source");
 
     Closure *closure = clvalue(L->ci->func);
     LuaTable *environment = closure->env;
     if (!environment)
-        luaG_runerror(L, "strict AOT global set requires a closure environment");
+        aotFault(L, "global set requires a closure environment");
 
     // Root the decoded key throughout raw insertion or a possible __newindex call. The source and
     // environment remain rooted in the active frame and closure; reload the source after possible
@@ -1200,7 +1243,7 @@ extern "C" void luauc_runtime_v1_forn_prepare(lua_State *L, uint32_t baseRegiste
     Proto *proto = activeAotFrameProto(L, "numeric loop preparation");
     if (baseRegister > proto->maxstacksize || proto->maxstacksize - baseRegister < 3 ||
         L->base + baseRegister + 3 > L->top)
-        luaG_runerror(L, "strict AOT numeric loop preparation exceeds the live frame");
+        aotFault(L, "numeric loop preparation exceeds the live frame");
 
     TValue *loop = L->base + baseRegister;
     luaV_prepareFORN(L, loop, loop + 1, loop + 2);
@@ -1214,22 +1257,22 @@ extern "C" int32_t luauc_runtime_v1_fastcall(lua_State *L, uint32_t builtinId,
     TValue *destination = activeAotRegister(L, proto, destinationRegister, "fastcall");
     TValue *source = activeAotRegister(L, proto, sourceRegister, "fastcall");
     if (destination >= L->top || source >= L->top)
-        luaG_runerror(L, "strict AOT fastcall requires published live registers");
+        aotFault(L, "fastcall requires published live registers");
 
     if (builtinId >= 256 || resultCount < LUA_MULTRET ||
         (resultCount >= 0 && (uint32_t(resultCount) > proto->maxstacksize - destinationRegister ||
                               L->base + destinationRegister + resultCount > L->top)))
-        luaG_runerror(L, "strict AOT fastcall rejected decoded builtin operands");
+        aotFault(L, "fastcall rejected decoded builtin operands");
 
     int actualParameterCount = parameterCount;
     if (parameterCount == LUAUC_RUNTIME_V1_MULTRET) {
         TValue *firstArgument = L->base + destinationRegister + 1;
         const ptrdiff_t count = L->top - firstArgument;
         if (count < 0 || count > INT_MAX)
-            luaG_runerror(L, "strict AOT fastcall rejected dynamic parameter range");
+            aotFault(L, "fastcall rejected dynamic parameter range");
         actualParameterCount = int(count);
     } else if (parameterCount < 0) {
-        luaG_runerror(L, "strict AOT fastcall rejected parameter count %d", parameterCount);
+        aotFault(L, "fastcall rejected parameter count %d", parameterCount);
     }
 
     if (actualParameterCount < 1)
@@ -1237,9 +1280,9 @@ extern "C" int32_t luauc_runtime_v1_fastcall(lua_State *L, uint32_t builtinId,
     if (parameterCount == LUAUC_RUNTIME_V1_MULTRET &&
         (sourceRegister != destinationRegister + 1 || argumentTwo != destinationRegister + 2 ||
          argumentThree != AOT_FASTCALL_NO_OPERAND))
-        luaG_runerror(L, "strict AOT fastcall rejected multret argument layout");
+        aotFault(L, "fastcall rejected multret argument layout");
     if (argumentThree != AOT_FASTCALL_NO_OPERAND && argumentTwo == AOT_FASTCALL_NO_OPERAND)
-        luaG_runerror(L, "strict AOT fastcall rejected sparse optional arguments");
+        aotFault(L, "fastcall rejected sparse optional arguments");
     // Generic LOP_FASTCALL places every argument in contiguous slots starting at
     // sourceRegister. argumentTwo is the second slot. argumentThree stays empty.
     // FASTCALL3 still carries both optional registers and is not this shape.
@@ -1251,12 +1294,12 @@ extern "C" int32_t luauc_runtime_v1_fastcall(lua_State *L, uint32_t builtinId,
                                           : argumentTwo != AOT_FASTCALL_NO_OPERAND ? 2
                                                                                    : 1;
         if (actualParameterCount != encodedParameterCount)
-            luaG_runerror(L, "strict AOT fastcall rejected fixed argument layout");
+            aotFault(L, "fastcall rejected fixed argument layout");
     }
     if (parameterCount == LUAUC_RUNTIME_V1_MULTRET &&
         (uint32_t(actualParameterCount) > proto->maxstacksize - sourceRegister ||
          L->base + sourceRegister + actualParameterCount > L->top))
-        luaG_runerror(L, "strict AOT fastcall parameters exceed the live compiled frame");
+        aotFault(L, "fastcall parameters exceed the live compiled frame");
 
     LuaTable *environment = clvalue(L->ci->func)->env;
     if (!environment || !environment->safeenv)
@@ -1264,7 +1307,7 @@ extern "C" int32_t luauc_runtime_v1_fastcall(lua_State *L, uint32_t builtinId,
 
     luau_FastFunction fastFunction = luauF_table[builtinId];
     if (!fastFunction)
-        luaG_runerror(L, "strict AOT fastcall resolved a missing runtime builtin");
+        aotFault(L, "fastcall resolved a missing runtime builtin");
 
     TValue *additionalArguments = nullptr;
     if (contiguousStackArguments) {
@@ -1272,7 +1315,7 @@ extern "C" int32_t luauc_runtime_v1_fastcall(lua_State *L, uint32_t builtinId,
             argumentTwo != sourceRegister + 1 || sourceRegister >= proto->maxstacksize ||
             uint32_t(actualParameterCount) > proto->maxstacksize - sourceRegister ||
             L->base + sourceRegister + actualParameterCount > L->top)
-            luaG_runerror(L, "strict AOT fastcall rejected contiguous argument layout");
+            aotFault(L, "fastcall rejected contiguous argument layout");
         additionalArguments = L->base + sourceRegister + 1;
     } else if (parameterCount == LUAUC_RUNTIME_V1_MULTRET) {
         // FASTCALL/FASTCALL1 encode destination+2 as the open argument-range boundary. For a
@@ -1289,7 +1332,7 @@ extern "C" int32_t luauc_runtime_v1_fastcall(lua_State *L, uint32_t builtinId,
             // the active stack, so they cannot participate in the offset/reload protocol below.
             if ((argumentTwo & LUAUC_AOT_OPERAND_V1_CONSTANT_FLAG) != 0 ||
                 (argumentThree & LUAUC_AOT_OPERAND_V1_CONSTANT_FLAG) != 0)
-                luaG_runerror(L, "strict AOT fastcall rejected constant FASTCALL3 operands");
+                aotFault(L, "fastcall rejected constant FASTCALL3 operands");
             const TValue *third = activeAotValueOperand(L, proto, argumentThree, "fastcall");
             const ptrdiff_t secondOffset = second - L->base;
             const ptrdiff_t thirdOffset = third - L->base;
@@ -1367,16 +1410,16 @@ extern "C" uint32_t luauc_runtime_v1_type_name(lua_State *L, uint32_t destinatio
         activeAotRegister(L, proto, destinationRegister, customName ? "typeof" : "type");
     TValue *source = activeAotRegister(L, proto, sourceRegister, customName ? "typeof" : "type");
     if (destination >= L->top || source >= L->top)
-        luaG_runerror(L, "strict AOT type name requires published live registers");
+        aotFault(L, "type name requires published live registers");
     if (customName > 1)
-        luaG_runerror(L, "strict AOT type name rejected mode %u", customName);
+        aotFault(L, "type name rejected mode %u", customName);
 
     // TValue tags at or beyond LUA_T_COUNT are GC-only implementation tags and are never legal in
     // user registers. Validate before indexing global type metadata or entering the pinned typeof
     // machinery, both of which rely on that invariant.
     const int tag = ttype(source);
     if (unsigned(tag) >= unsigned(LUA_T_COUNT))
-        luaG_runerror(L, "strict AOT type name rejected internal tag %d", tag);
+        aotFault(L, "type name rejected internal tag %d", tag);
 
     // type() deliberately ignores custom names and uses the canonical global tag-name array.
     // typeof() performs the complete pinned raw lookup: per-userdata __type, tagged-lightuserdata
@@ -1385,7 +1428,7 @@ extern "C" uint32_t luauc_runtime_v1_type_name(lua_State *L, uint32_t destinatio
     // metadata. Gray the active thread before publishing that collectable pointer into its stack.
     const TString *name = customName ? luaT_objtypenamestr(L, source) : L->global->ttname[tag];
     if (!name)
-        luaG_runerror(L, "strict AOT type name resolved missing runtime metadata");
+        aotFault(L, "type name resolved missing runtime metadata");
     luaC_threadbarrier(L);
     setsvalue(L, destination, name);
     return LUAUC_RUNTIME_V1_OK;
@@ -1399,7 +1442,7 @@ extern "C" void luauc_runtime_v1_set_list(lua_State *L, uint32_t tableRegister, 
     if (int32_t(count) == -1) {
         // Match LOP_SETLIST: C == 0 means copy every value from the source through L->top.
         if (!L->base || !L->ci || L->top < L->base + sourceStart)
-            luaG_runerror(L, "strict AOT SETLIST rejected the validated array range");
+            aotFault(L, "SETLIST rejected the validated array range");
         resolved = uint32_t(L->top - (L->base + sourceStart));
         L->top = L->ci->top;
         sizeLimit = UINT32_MAX;
@@ -1409,7 +1452,7 @@ extern "C" void luauc_runtime_v1_set_list(lua_State *L, uint32_t tableRegister, 
         (int32_t(count) != -1 && (resolved == 0 || resolved > uint32_t(proto->maxstacksize) - sourceStart ||
                                      L->base + sourceStart + resolved > L->top)) ||
         (int32_t(count) == -1 && resolved > uint32_t(proto->maxstacksize) - sourceStart))
-        luaG_runerror(L, "strict AOT SETLIST rejected the validated array range");
+        aotFault(L, "SETLIST rejected the validated array range");
     if (resolved == 0)
         return;
     count = resolved;
@@ -1417,7 +1460,7 @@ extern "C" void luauc_runtime_v1_set_list(lua_State *L, uint32_t tableRegister, 
 
     const uint64_t last = uint64_t(startIndex) + count - 1;
     if (last > INT_MAX)
-        luaG_runerror(L, "strict AOT SETLIST exceeds the supported array size");
+        luaG_runerror(L, "table constructor has more elements than a table can hold");
 
     if (knownSize == UINT32_MAX) {
         // A natural SETLIST can carry undef for the optimizer's known table size. Match the pinned
@@ -1426,7 +1469,7 @@ extern "C" void luauc_runtime_v1_set_list(lua_State *L, uint32_t tableRegister, 
         if (uint32_t(table->sizearray) < uint32_t(last))
             luaH_resizearray(L, table, int(last));
     } else if (knownSize > INT_MAX || table->sizearray != int(knownSize) || last > knownSize) {
-        luaG_runerror(L, "strict AOT SETLIST exceeds the validated array size");
+        aotFault(L, "SETLIST exceeds the validated array size");
     }
 
     table = activeAotTable(L, proto, tableRegister, false, "SETLIST");
@@ -1442,7 +1485,7 @@ extern "C" void luauc_runtime_v1_array_set(lua_State *L, uint32_t tableRegister,
     LuaTable *table = activeAotTable(L, proto, tableRegister, true, "array set");
     TValue *source = activeAotRegister(L, proto, sourceRegister, "array set");
     if (index == 0 || index > uint32_t(table->sizearray))
-        luaG_runerror(L, "strict AOT array set index %u is outside the array part", index);
+        aotFault(L, "array set index %u is outside the array part", index);
 
     setobj2t(L, &table->array[index - 1], source);
     luaC_barriert(L, table, source);
@@ -1454,7 +1497,7 @@ extern "C" void luauc_runtime_v1_array_get(lua_State *L, uint32_t destinationReg
     LuaTable *table = activeAotTable(L, proto, tableRegister, false, "array get");
     TValue *destination = activeAotRegister(L, proto, destinationRegister, "array get");
     if (index == 0 || index > uint32_t(table->sizearray))
-        luaG_runerror(L, "strict AOT array get index %u is outside the array part", index);
+        aotFault(L, "array get index %u is outside the array part", index);
 
     setobj2s(L, destination, &table->array[index - 1]);
 }
@@ -1483,7 +1526,7 @@ extern "C" void luauc_runtime_v1_concat(lua_State *L, uint32_t destinationRegist
     Proto *proto = activeAotFrameProto(L, "concatenation");
     if (count < 2 || sourceStart >= proto->maxstacksize ||
         count > uint32_t(proto->maxstacksize) - sourceStart)
-        luaG_runerror(L, "strict AOT concatenation rejected the compiled register range");
+        aotFault(L, "concatenation rejected the compiled register range");
 
     TValue *destination = activeAotRegister(L, proto, destinationRegister, "concatenation");
     if (L->top < L->base + sourceStart + count)
@@ -1517,14 +1560,14 @@ extern "C" void luauc_runtime_v1_slice_string(lua_State *L, uint32_t destination
     activeAotRegister(L, proto, destinationRegister, "string slice");
     TValue *sourceValue = activeAotRegister(L, proto, sourceRegister, "string slice");
     if (sourceValue >= L->top || !ttisstring(sourceValue))
-        luaG_runerror(L, "strict AOT string slice requires a live string");
+        aotFault(L, "string slice requires a live string");
     TString *text = tsvalue(sourceValue);
     const uint32_t available = uint32_t(text->len);
     if (length == 0) {
         if (offset != 0)
-            luaG_runerror(L, "strict AOT string slice rejected an empty range");
+            aotFault(L, "string slice rejected an empty range");
     } else if (offset > available || length > available - offset) {
-        luaG_runerror(L, "strict AOT string slice rejected a range outside the string");
+        aotFault(L, "string slice rejected a range outside the string");
     }
 
     // Match lua_pushlstring: assist, then gray the thread, then allocate. String bytes do not
@@ -1533,14 +1576,14 @@ extern "C" void luauc_runtime_v1_slice_string(lua_State *L, uint32_t destination
     luaC_threadbarrier(L);
     sourceValue = L->base + sourceRegister;
     if (sourceValue >= L->top || !ttisstring(sourceValue))
-        luaG_runerror(L, "strict AOT string slice requires a live string");
+        aotFault(L, "string slice requires a live string");
     text = tsvalue(sourceValue);
     const uint32_t availableAfter = uint32_t(text->len);
     if (length == 0) {
         if (offset != 0)
-            luaG_runerror(L, "strict AOT string slice rejected an empty range");
+            aotFault(L, "string slice rejected an empty range");
     } else if (offset > availableAfter || length > availableAfter - offset) {
-        luaG_runerror(L, "strict AOT string slice rejected a range outside the string");
+        aotFault(L, "string slice rejected a range outside the string");
     }
     const char *bytes = getstr(text) + offset;
     TString *slice = luaS_newlstr(L, bytes, length);
@@ -1829,7 +1872,7 @@ extern "C" void luauc_runtime_v1_do_len(lua_State *L, uint32_t destinationRegist
     activeAotRegister(L, proto, destinationRegister, "length");
     activeAotRegister(L, proto, sourceRegister, "length");
     if (L->base + destinationRegister >= L->top || L->base + sourceRegister >= L->top)
-        luaG_runerror(L, "strict AOT length requires published live registers");
+        aotFault(L, "length requires published live registers");
 
     // luaV_dolen can invoke __len and relocate the stack. Gray a black thread before its temporary
     // call arguments become visible, retain top only as an offset, and pass freshly computed
@@ -1844,10 +1887,10 @@ extern "C" void luauc_runtime_v1_forg_prep(lua_State *L, uint32_t baseRegister) 
     Proto *proto = activeAotFrameProto(L, "generic iteration preparation");
     const uint32_t frameSize = proto->maxstacksize;
     if (baseRegister > frameSize || frameSize - baseRegister < 3)
-        luaG_runerror(L, "strict AOT generic iteration preparation exceeds the compiled frame");
+        aotFault(L, "generic iteration preparation exceeds the compiled frame");
     if (L->base + baseRegister + 3 > L->top)
-        luaG_runerror(L,
-                      "strict AOT generic iteration preparation requires live iterator registers");
+        aotFault(L,
+                      "generic iteration preparation requires live iterator registers");
 
     TValue *iterator = L->base + baseRegister;
     if (ttisfunction(iterator))
@@ -1895,14 +1938,14 @@ extern "C" void luauc_runtime_v1_forgprep_xnext_fallback(lua_State *L, uint32_t 
     Proto *proto = activeAotFrameProto(L, "next iteration preparation");
     if (baseRegister > proto->maxstacksize || proto->maxstacksize - baseRegister < 3 ||
         L->base + baseRegister + 3 > L->top)
-        luaG_runerror(L, "strict AOT next iteration preparation exceeds the live frame");
+        aotFault(L, "next iteration preparation exceeds the live frame");
 
     TValue *iterator = L->base + baseRegister;
     TValue *state = iterator + 1;
     TValue *control = iterator + 2;
     LuaTable *environment = clvalue(L->ci->func)->env;
     if (!environment)
-        luaG_runerror(L, "strict AOT next iteration preparation requires a closure environment");
+        aotFault(L, "next iteration preparation requires a closure environment");
 
     // This helper owns the complete pinned FORGPREP_NEXT/FORGPREP_INEXT decision, including the
     // CHECK_SAFE_ENV that upstream may optimize to NOP in the serialized IR. These specialized
@@ -1929,7 +1972,7 @@ static uint32_t forgLoopVariableCount(lua_State *L, uint32_t aux, const char *op
     // two variable registers, so ra+3 and ra+4 are live for both counts.
     if ((aux & 0x7fffff00) != 0 || variableCount == 0 ||
         ((aux & 0x80000000) != 0 && variableCount > 2))
-        luaG_runerror(L, "strict AOT %s rejected FORGLOOP aux 0x%08x", operation, aux);
+        aotFault(L, "%s rejected FORGLOOP aux 0x%08x", operation, aux);
     return variableCount;
 }
 
@@ -1939,18 +1982,18 @@ extern "C" uint32_t luauc_runtime_v1_forg_loop(lua_State *L, uint32_t baseRegist
     const uint32_t variableCount = forgLoopVariableCount(L, aux, "generic iteration");
     const uint32_t requiredRegisters = variableCount + 3 > 5 ? variableCount + 3 : 5;
     if (baseRegister > frameSize || requiredRegisters > frameSize - baseRegister)
-        luaG_runerror(L, "strict AOT generic iteration exceeds the compiled frame");
+        aotFault(L, "generic iteration exceeds the compiled frame");
     if (L->base + baseRegister + requiredRegisters > L->top)
-        luaG_runerror(L, "strict AOT generic iteration requires live result registers");
+        aotFault(L, "generic iteration requires live result registers");
 
     TValue *iterator = L->base + baseRegister;
     if (!ttisnil(iterator) || !ttistable(iterator + 1) || !ttislightuserdata(iterator + 2) ||
         lightuserdatatag(iterator + 2) != LU_TAG_ITERATOR)
-        luaG_runerror(L, "strict AOT generic iteration rejected invalid builtin iterator state");
+        aotFault(L, "generic iteration rejected invalid builtin iterator state");
 
     const uintptr_t cursor = reinterpret_cast<uintptr_t>(pvalue(iterator + 2));
     if (cursor > uintptr_t(INT_MAX))
-        luaG_runerror(L, "strict AOT generic iteration rejected an invalid iterator cursor");
+        aotFault(L, "generic iteration rejected an invalid iterator cursor");
 
     // FORGLOOP guarantees that variables beyond the key/value pair are nil on both body and exit.
     for (uint32_t index = 2; index < variableCount; ++index)
@@ -1996,28 +2039,28 @@ extern "C" uint32_t luauc_runtime_v1_forg_loop(lua_State *L, uint32_t baseRegist
 
 extern "C" void luauc_runtime_v1_return(lua_State *L, uint32_t sourceRegister, int32_t resultCount) {
     if (!L || !L->ci || !isLua(L->ci))
-        luaG_runerror(L, "strict AOT return helper entered without an active Luau frame");
+        aotFault(L, "return helper entered without an active Luau frame");
     if (resultCount < LUAUC_RUNTIME_V1_MULTRET)
-        luaG_runerror(L, "strict AOT return helper rejected result count %d", resultCount);
+        aotFault(L, "return helper rejected result count %d", resultCount);
 
     Closure *closure = clvalue(L->ci->func);
     Proto *proto = closure->l.p;
     if (sourceRegister > proto->maxstacksize)
-        luaG_runerror(L, "strict AOT return source is outside the compiled frame");
+        aotFault(L, "return source is outside the compiled frame");
 
     uint32_t actualResultCount;
     if (resultCount == LUAUC_RUNTIME_V1_MULTRET) {
         StkId first = L->base + sourceRegister;
         if (first > L->top)
-            luaG_runerror(L, "strict AOT dynamic return starts above the live stack top");
+            aotFault(L, "dynamic return starts above the live stack top");
         ptrdiff_t count = L->top - first;
         if (uint64_t(count) > UINT32_MAX)
-            luaG_runerror(L, "strict AOT dynamic return count exceeds the ABI limit");
+            aotFault(L, "dynamic return count exceeds the ABI limit");
         actualResultCount = uint32_t(count);
     } else {
         actualResultCount = uint32_t(resultCount);
         if (actualResultCount > uint32_t(proto->maxstacksize) - sourceRegister)
-            luaG_runerror(L, "strict AOT fixed return exceeds the compiled frame");
+            aotFault(L, "fixed return exceeds the compiled frame");
     }
 
     // A compiled return must never leave UpVal::v pointing into the frame that poscall will pop.
@@ -2057,7 +2100,7 @@ extern "C" void luauc_runtime_v1_do_arith(lua_State *L, uint32_t destinationRegi
     const TValue *lhs = activeAotValueOperand(L, proto, lhsRegister, "arithmetic");
     const TValue *rhs = activeAotValueOperand(L, proto, rhsRegister, "arithmetic");
     if (destination >= L->top)
-        luaG_runerror(L, "strict AOT arithmetic requires a published live destination");
+        aotFault(L, "arithmetic requires a published live destination");
 
     // All pinned arithmetic implementations either finish synchronously or invoke their
     // metamethod through non-yieldable luaD_call. Preserve the caller's live top and gray a black
@@ -2092,7 +2135,7 @@ extern "C" void luauc_runtime_v1_do_arith(lua_State *L, uint32_t destinationRegi
         luaV_doarithimpl<TM_UNM>(L, destination, lhs, rhs);
         break;
     default:
-        luaG_runerror(L, "strict AOT arithmetic helper rejected operation %u", operation);
+        aotFault(L, "arithmetic helper rejected operation %u", operation);
     }
 
     L->top = restorestack(L, liveTop);
@@ -2121,7 +2164,7 @@ extern "C" uint32_t luauc_runtime_v1_compare_any(lua_State *L, uint32_t lhsRegis
         result = luaV_lessequal(L, lhs, rhs);
         break;
     default:
-        luaG_runerror(L, "strict AOT comparison helper rejected operation %u", operation);
+        aotFault(L, "comparison helper rejected operation %u", operation);
     }
 
     L->top = restorestack(L, liveTop);
@@ -2153,22 +2196,22 @@ static Closure *findAotClosureTemplate(Proto *parent, Proto *child) {
 extern "C" void luauc_runtime_v1_dupclosure(lua_State *L, uint32_t destinationRegister,
                                           uint32_t childProtoId) {
     if (!L || !L->ci || !isLua(L->ci))
-        luaG_runerror(L, "strict AOT closure helper entered without an active Luau frame");
+        aotFault(L, "closure helper entered without an active Luau frame");
 
     Closure *parentClosure = clvalue(L->ci->func);
     Proto *parent = parentClosure->l.p;
     if (destinationRegister >= parent->maxstacksize)
-        luaG_runerror(L, "strict AOT closure destination is outside the compiled frame");
+        aotFault(L, "closure destination is outside the compiled frame");
 
     Proto *child = findDirectAotChild(parent, childProtoId);
     if (!child)
-        luaG_runerror(L, "strict AOT closure helper rejected non-child Proto %u", childProtoId);
+        aotFault(L, "closure helper rejected non-child Proto %u", childProtoId);
     if (child->nups != 0)
-        luaG_runerror(L, "strict AOT DUPCLOSURE does not support captured upvalues");
+        aotFault(L, "DUPCLOSURE does not support captured upvalues");
 
     Closure *kcl = findAotClosureTemplate(parent, child);
     if (!kcl)
-        luaG_runerror(L, "strict AOT DUPCLOSURE is missing a proto-k template");
+        aotFault(L, "DUPCLOSURE is missing a proto-k template");
 
     // Pinned LOP_DUPCLOSURE: reuse the template iff it still shares the parent env.
     Closure *ncl = (kcl->env == parentClosure->env) ? kcl : luaF_newLclosure(L, 0, parentClosure->env, child);
@@ -2185,39 +2228,39 @@ extern "C" void luauc_runtime_v1_dupclosure_capture(lua_State *L, uint32_t desti
                                                   uint32_t captureKind, uint32_t sourceIndex,
                                                   uint32_t checkGc) {
     if (!L || !L->ci || !isLua(L->ci))
-        luaG_runerror(L, "strict AOT DUPCLOSURE entered without an active Luau frame");
+        aotFault(L, "DUPCLOSURE entered without an active Luau frame");
 
     Closure *parentClosure = clvalue(L->ci->func);
     Proto *parent = parentClosure->l.p;
     if (destinationRegister >= parent->maxstacksize)
-        luaG_runerror(L, "strict AOT DUPCLOSURE destination is outside the compiled frame");
+        aotFault(L, "DUPCLOSURE destination is outside the compiled frame");
     if (checkGc > 1)
-        luaG_runerror(L, "strict AOT DUPCLOSURE rejected invalid GC marker %u", checkGc);
+        aotFault(L, "DUPCLOSURE rejected invalid GC marker %u", checkGc);
 
     Proto *child = findDirectAotChild(parent, childProtoId);
     if (!child)
-        luaG_runerror(L, "strict AOT DUPCLOSURE rejected non-child Proto %u", childProtoId);
+        aotFault(L, "DUPCLOSURE rejected non-child Proto %u", childProtoId);
     if (child->nups == 0 || captureIndex >= child->nups)
-        luaG_runerror(L, "strict AOT DUPCLOSURE capture is outside the child closure");
+        aotFault(L, "DUPCLOSURE capture is outside the child closure");
     if (checkGc != 0 && captureIndex + 1 != child->nups)
-        luaG_runerror(L, "strict AOT DUPCLOSURE GC marker precedes the final capture");
+        aotFault(L, "DUPCLOSURE GC marker precedes the final capture");
 
     switch (captureKind) {
     case LUAUC_AOT_CAPTURE_V1_VAL:
         if (sourceIndex >= parent->maxstacksize)
-            luaG_runerror(L, "strict AOT DUPCLOSURE capture register is outside the parent frame");
+            aotFault(L, "DUPCLOSURE capture register is outside the parent frame");
         break;
     case LUAUC_AOT_CAPTURE_V1_UPVAL:
         if (sourceIndex >= parent->nups || sourceIndex >= parentClosure->nupvalues)
-            luaG_runerror(L, "strict AOT DUPCLOSURE source upvalue is outside the parent closure");
+            aotFault(L, "DUPCLOSURE source upvalue is outside the parent closure");
         break;
     default:
-        luaG_runerror(L, "strict AOT DUPCLOSURE rejected capture kind %u", captureKind);
+        aotFault(L, "DUPCLOSURE rejected capture kind %u", captureKind);
     }
 
     Closure *kcl = findAotClosureTemplate(parent, child);
     if (!kcl)
-        luaG_runerror(L, "strict AOT DUPCLOSURE is missing a proto-k template");
+        aotFault(L, "DUPCLOSURE is missing a proto-k template");
 
     Closure *ncl;
     if (captureIndex == 0) {
@@ -2228,10 +2271,10 @@ extern "C" void luauc_runtime_v1_dupclosure_capture(lua_State *L, uint32_t desti
     } else {
         TValue *destination = L->base + destinationRegister;
         if (L->top <= destination || !isLfunction(destination))
-            luaG_runerror(L, "strict AOT DUPCLOSURE lost its published closure");
+            aotFault(L, "DUPCLOSURE lost its published closure");
         ncl = clvalue(destination);
         if (ncl->l.p != child || ncl->nupvalues != child->nups)
-            luaG_runerror(L, "strict AOT DUPCLOSURE resumed with a different child closure");
+            aotFault(L, "DUPCLOSURE resumed with a different child closure");
     }
 
     TValue *uv = captureKind == LUAUC_AOT_CAPTURE_V1_VAL ? L->base + sourceIndex
@@ -2264,20 +2307,20 @@ extern "C" void luauc_runtime_v1_dupclosure_capture(lua_State *L, uint32_t desti
 extern "C" void luauc_runtime_v1_newclosure_empty(lua_State *L, uint32_t destinationRegister,
                                                  uint32_t childProtoId, uint32_t checkGc) {
     if (!L || !L->ci || !isLua(L->ci))
-        luaG_runerror(L, "strict AOT NEWCLOSURE entered without an active Luau frame");
+        aotFault(L, "NEWCLOSURE entered without an active Luau frame");
 
     Closure *parentClosure = clvalue(L->ci->func);
     Proto *parent = parentClosure->l.p;
     if (destinationRegister >= parent->maxstacksize)
-        luaG_runerror(L, "strict AOT NEWCLOSURE destination is outside the compiled frame");
+        aotFault(L, "NEWCLOSURE destination is outside the compiled frame");
     if (checkGc > 1)
-        luaG_runerror(L, "strict AOT NEWCLOSURE rejected invalid GC marker %u", checkGc);
+        aotFault(L, "NEWCLOSURE rejected invalid GC marker %u", checkGc);
 
     Proto *child = findDirectAotChild(parent, childProtoId);
     if (!child)
-        luaG_runerror(L, "strict AOT NEWCLOSURE rejected non-child Proto %u", childProtoId);
+        aotFault(L, "NEWCLOSURE rejected non-child Proto %u", childProtoId);
     if (child->nups != 0)
-        luaG_runerror(L, "strict AOT empty NEWCLOSURE received captured upvalues");
+        aotFault(L, "empty NEWCLOSURE received captured upvalues");
 
     Closure *closure = luaF_newLclosure(L, 0, parentClosure->env, child);
     setclvalue(L, L->base + destinationRegister, closure);
@@ -2292,35 +2335,35 @@ extern "C" void luauc_runtime_v1_newclosure_capture(lua_State *L, uint32_t desti
                                                   uint32_t captureKind, uint32_t sourceIndex,
                                                   uint32_t checkGc) {
     if (!L || !L->ci || !isLua(L->ci))
-        luaG_runerror(L, "strict AOT NEWCLOSURE entered without an active Luau frame");
+        aotFault(L, "NEWCLOSURE entered without an active Luau frame");
 
     Closure *parentClosure = clvalue(L->ci->func);
     Proto *parent = parentClosure->l.p;
     if (destinationRegister >= parent->maxstacksize)
-        luaG_runerror(L, "strict AOT NEWCLOSURE destination is outside the compiled frame");
+        aotFault(L, "NEWCLOSURE destination is outside the compiled frame");
     if (checkGc > 1)
-        luaG_runerror(L, "strict AOT NEWCLOSURE rejected invalid GC marker %u", checkGc);
+        aotFault(L, "NEWCLOSURE rejected invalid GC marker %u", checkGc);
 
     Proto *child = findDirectAotChild(parent, childProtoId);
     if (!child)
-        luaG_runerror(L, "strict AOT NEWCLOSURE rejected non-child Proto %u", childProtoId);
+        aotFault(L, "NEWCLOSURE rejected non-child Proto %u", childProtoId);
     if (child->nups == 0 || captureIndex >= child->nups)
-        luaG_runerror(L, "strict AOT NEWCLOSURE capture is outside the child closure");
+        aotFault(L, "NEWCLOSURE capture is outside the child closure");
     if (checkGc != 0 && captureIndex + 1 != child->nups)
-        luaG_runerror(L, "strict AOT NEWCLOSURE GC marker precedes the final capture");
+        aotFault(L, "NEWCLOSURE GC marker precedes the final capture");
 
     switch (captureKind) {
     case LUAUC_AOT_CAPTURE_V1_VAL:
     case LUAUC_AOT_CAPTURE_V1_REF:
         if (sourceIndex >= parent->maxstacksize)
-            luaG_runerror(L, "strict AOT NEWCLOSURE capture register is outside the parent frame");
+            aotFault(L, "NEWCLOSURE capture register is outside the parent frame");
         break;
     case LUAUC_AOT_CAPTURE_V1_UPVAL:
         if (sourceIndex >= parent->nups || sourceIndex >= parentClosure->nupvalues)
-            luaG_runerror(L, "strict AOT NEWCLOSURE source upvalue is outside the parent closure");
+            aotFault(L, "NEWCLOSURE source upvalue is outside the parent closure");
         break;
     default:
-        luaG_runerror(L, "strict AOT NEWCLOSURE rejected capture kind %u", captureKind);
+        aotFault(L, "NEWCLOSURE rejected capture kind %u", captureKind);
     }
 
     Closure *closure;
@@ -2335,17 +2378,17 @@ extern "C" void luauc_runtime_v1_newclosure_capture(lua_State *L, uint32_t desti
     } else {
         TValue *destination = L->base + destinationRegister;
         if (L->top <= destination || !isLfunction(destination))
-            luaG_runerror(L, "strict AOT NEWCLOSURE lost its published closure");
+            aotFault(L, "NEWCLOSURE lost its published closure");
 
         closure = clvalue(destination);
         if (closure->l.p != child || closure->nupvalues != child->nups ||
             closure->stacksize != child->maxstacksize || closure->env != parentClosure->env)
-            luaG_runerror(L, "strict AOT NEWCLOSURE resumed with a different child closure");
+            aotFault(L, "NEWCLOSURE resumed with a different child closure");
         // A fresh NEWCLOSURE never uses DUPCLOSURE's preload state. Borrow the byte only while the
         // closure is unreachable to user code so even a captured nil cannot disguise a skipped or
         // repeated continuation capture, then restore its ordinary zero value after the final slot.
         if (closure->preload != captureIndex)
-            luaG_runerror(L, "strict AOT NEWCLOSURE captures are not sequential");
+            aotFault(L, "NEWCLOSURE captures are not sequential");
     }
 
     switch (captureKind) {
@@ -2369,13 +2412,13 @@ extern "C" void luauc_runtime_v1_newclosure_capture(lua_State *L, uint32_t desti
 extern "C" void luauc_runtime_v1_get_upvalue(lua_State *L, uint32_t destinationRegister,
                                            uint32_t upvalueIndex) {
     if (!L || !L->ci || !isLua(L->ci))
-        luaG_runerror(L, "strict AOT upvalue helper entered without an active Luau frame");
+        aotFault(L, "upvalue helper entered without an active Luau frame");
 
     Closure *closure = clvalue(L->ci->func);
     Proto *proto = closure->l.p;
     if (destinationRegister >= proto->maxstacksize || upvalueIndex >= proto->nups ||
         upvalueIndex >= closure->nupvalues)
-        luaG_runerror(L, "strict AOT upvalue access is outside the compiled closure");
+        aotFault(L, "upvalue access is outside the compiled closure");
     TValue *upvalueRef = &closure->l.uprefs[upvalueIndex];
     const TValue *value = upvalueRef;
     if (ttype(upvalueRef) == LUA_TUPVAL)
@@ -2387,16 +2430,16 @@ extern "C" void luauc_runtime_v1_get_upvalue(lua_State *L, uint32_t destinationR
 extern "C" void luauc_runtime_v1_set_upvalue(lua_State *L, uint32_t upvalueIndex,
                                            uint32_t sourceRegister) {
     if (!L || !L->ci || !isLua(L->ci))
-        luaG_runerror(L, "strict AOT upvalue mutation entered without an active Luau frame");
+        aotFault(L, "upvalue mutation entered without an active Luau frame");
 
     Closure *closure = clvalue(L->ci->func);
     Proto *proto = closure->l.p;
     if (sourceRegister >= proto->maxstacksize || upvalueIndex >= proto->nups ||
         upvalueIndex >= closure->nupvalues)
-        luaG_runerror(L, "strict AOT upvalue mutation is outside the compiled closure");
+        aotFault(L, "upvalue mutation is outside the compiled closure");
     TValue *upvalueRef = &closure->l.uprefs[upvalueIndex];
     if (ttype(upvalueRef) != LUA_TUPVAL)
-        luaG_runerror(L, "strict AOT upvalue mutation requires a reference capture");
+        aotFault(L, "upvalue mutation requires a reference capture");
 
     UpVal *cell = upvalue(upvalueRef);
     setobj(L, cell->v, L->base + sourceRegister);
@@ -2405,12 +2448,12 @@ extern "C" void luauc_runtime_v1_set_upvalue(lua_State *L, uint32_t upvalueIndex
 
 extern "C" void luauc_runtime_v1_close_upvalues(lua_State *L, uint32_t firstRegister) {
     if (!L || !L->ci || !isLua(L->ci))
-        luaG_runerror(L, "strict AOT upvalue close entered without an active Luau frame");
+        aotFault(L, "upvalue close entered without an active Luau frame");
 
     Closure *closure = clvalue(L->ci->func);
     Proto *proto = closure->l.p;
     if (firstRegister >= proto->maxstacksize)
-        luaG_runerror(L, "strict AOT upvalue close is outside the compiled frame");
+        aotFault(L, "upvalue close is outside the compiled frame");
 
     StkId first = L->base + firstRegister;
     if (L->openupval && L->openupval->v >= first)
@@ -2423,26 +2466,26 @@ extern "C" const LuaucRuntimePreparedCallV1 *luauc_runtime_v1_prepare_compiled_c
     lua_State *L, uint32_t functionRegister, int32_t parameterCount, int32_t resultCount) {
     gPreparedCall = {};
     if (!L || !L->ci || !isLua(L->ci))
-        luaG_runerror(L, "strict AOT prepared call entered without an active Luau frame");
+        aotFault(L, "prepared call entered without an active Luau frame");
     if (parameterCount < LUAUC_RUNTIME_V1_MULTRET || resultCount < LUAUC_RUNTIME_V1_MULTRET)
-        luaG_runerror(L, "strict AOT prepared call rejected %d parameters and %d results",
+        aotFault(L, "prepared call rejected %d parameters and %d results",
                       parameterCount, resultCount);
 
     Closure *caller = clvalue(L->ci->func);
     Proto *callerProto = caller->l.p;
     if (functionRegister >= callerProto->maxstacksize)
-        luaG_runerror(L, "strict AOT prepared call target is outside the compiled caller frame");
+        aotFault(L, "prepared call target is outside the compiled caller frame");
 
     StkId function = L->base + functionRegister;
     if (parameterCount == LUAUC_RUNTIME_V1_MULTRET) {
         if (L->top < function + 1)
-            luaG_runerror(L, "strict AOT prepared dynamic call starts above the live stack top");
+            aotFault(L, "prepared dynamic call starts above the live stack top");
     } else if (uint32_t(parameterCount) >= uint32_t(callerProto->maxstacksize) - functionRegister) {
-        luaG_runerror(L, "strict AOT prepared fixed call arguments exceed the compiled caller frame");
+        aotFault(L, "prepared fixed call arguments exceed the compiled caller frame");
     }
     if (resultCount != LUAUC_RUNTIME_V1_MULTRET &&
         uint32_t(resultCount) > uint32_t(callerProto->maxstacksize) - functionRegister)
-        luaG_runerror(L, "strict AOT prepared fixed call results exceed the compiled caller frame");
+        aotFault(L, "prepared fixed call results exceed the compiled caller frame");
 
     if (parameterCount != LUAUC_RUNTIME_V1_MULTRET)
         L->top = function + parameterCount + 1;
@@ -2456,25 +2499,25 @@ extern "C" const LuaucRuntimePreparedCallV1 *luauc_runtime_v1_prepare_compiled_c
     }
     if (precallStatus == PCRYIELD) {
         if (!validCallSuspension(L) && !validScheduledReentrySuspension(L))
-            luaG_runerror(L,
-                          "strict AOT prepared call returned PCRYIELD without an installed C suspension");
+            aotFault(L,
+                          "prepared call returned PCRYIELD without an installed C suspension");
         gPreparedCall.status = LUAUC_RUNTIME_V1_YIELDED;
         return &gPreparedCall;
     }
     if (precallStatus != PCRLUA)
-        luaG_runerror(L, "strict AOT prepared call received invalid precall status %d", precallStatus);
+        aotFault(L, "prepared call received invalid precall status %d", precallStatus);
 
     CallInfo *calleeFrame = L->ci;
     if (!calleeFrame || !ttisfunction(calleeFrame->func) || clvalue(calleeFrame->func)->isC)
-        luaG_runerror(L, "strict AOT prepared call did not install a Luau callee frame");
+        aotFault(L, "prepared call did not install a Luau callee frame");
 
     Closure *callee = clvalue(calleeFrame->func);
     const LuaucRuntimeProtoV1 *metadata =
         callee->l.p ? static_cast<const LuaucRuntimeProtoV1 *>(callee->l.p->execdata) : nullptr;
     if (!rememberValidAotProto(callee->l.p, metadata))
-        luaG_runerror(L, "strict AOT prepared call rejected missing callee metadata");
+        aotFault(L, "prepared call rejected missing callee metadata");
     if (callee->nupvalues != metadata->nups)
-        luaG_runerror(L, "strict AOT prepared call rejected callee closure shape");
+        aotFault(L, "prepared call rejected callee closure shape");
     validateActiveAotEntry(L, metadata, "prepared nested entry");
 
     gPreparedCall.status = LUAUC_RUNTIME_V1_PREPARED;
@@ -2485,41 +2528,23 @@ extern "C" const LuaucRuntimePreparedCallV1 *luauc_runtime_v1_prepare_compiled_c
 }
 
 // Generated code returns INTERNAL_ERROR when it reaches a state the compiler treats as
-// unreachable, for example a dispatch target that has no arm. Name the generated function by its
-// package function id and, when the frame has a saved pc, the bytecode operation. luaG_runerror
-// adds the source line of the active frame.
+// unreachable, for example a dispatch target that has no arm.
 [[noreturn]] static void raiseGeneratedStatus(lua_State *L, uint32_t status, const char *kind) {
     if (status != LUAUC_RUNTIME_V1_INTERNAL_ERROR)
-        luaG_runerror(L, "strict AOT %s returned invalid status %u", kind, status);
-    const CallInfo *frame = L->ci;
-    const Proto *proto = frame && ttisfunction(frame->func) && !clvalue(frame->func)->isC
-                             ? clvalue(frame->func)->l.p
-                             : nullptr;
-    const LuaucRuntimeProtoV1 *metadata =
-        proto ? static_cast<const LuaucRuntimeProtoV1 *>(proto->execdata) : nullptr;
-    if (!metadata)
-        luaG_runerror(L, "strict AOT %s reported an internal error", kind);
-    const char *source = proto->source ? getstr(proto->source) : "?";
-    const int pc = frame->savedpc && proto->code ? int(frame->savedpc - proto->code) - 1 : -1;
-    if (pc >= 0 && pc < proto->sizecode)
-        luaG_runerror(L,
-                      "strict AOT %s %u (parent %d) of %s reported an internal error at bytecode pc %d (opcode %u)",
-                      kind, metadata->function_id, int(metadata->parent_id), source, pc,
-                      unsigned(proto->code[pc] & 0xff));
-    luaG_runerror(L, "strict AOT %s %u (parent %d) of %s reported an internal error", kind,
-                  metadata->function_id, int(metadata->parent_id), source);
+        aotFault(L, "the %s returned the unknown status %u", kind, status);
+    aotFault(L, "the %s reached a state that the compiler treats as unreachable", kind);
 }
 
 extern "C" void luauc_runtime_v1_finish_compiled_call(lua_State *L, uint32_t status) {
     if (!L || !L->ci)
-        luaG_runerror(L, "strict AOT compiled call finish requires an active frame");
+        aotFault(L, "compiled call finish requires an active frame");
     if (status == LUAUC_RUNTIME_V1_OK) {
         luau_poscall(L, L->base);
         luaC_checkGC(L);
         return;
     }
     if (status == LUAUC_RUNTIME_V1_UNSUPPORTED_TYPE)
-        luaG_runerror(L, "strict AOT nested numeric tier received an unsupported value type");
+        aotFault(L, "nested numeric tier received an unsupported value type");
     raiseGeneratedStatus(L, status, "nested function");
 }
 
@@ -2537,26 +2562,26 @@ static uint32_t callAotFunction(lua_State *L, StkId function, int32_t resultCoun
     }
     if (precallStatus == PCRYIELD) {
         if (!validCallSuspension(L) && !validScheduledReentrySuspension(L))
-            luaG_runerror(L,
-                          "strict AOT C call returned PCRYIELD without an installed C suspension");
+            aotFault(L,
+                          "C call returned PCRYIELD without an installed C suspension");
         return LUAUC_RUNTIME_V1_YIELDED;
     }
     if (precallStatus != PCRLUA)
-        luaG_runerror(L, "strict AOT call received invalid precall status %d", precallStatus);
+        aotFault(L, "call received invalid precall status %d", precallStatus);
 
     // luau_precall can reallocate the stack and can replace the original target through __call.
     // Validate the closure from the active installed frame, never the stale caller register.
     CallInfo *calleeFrame = L->ci;
     if (!calleeFrame || !ttisfunction(calleeFrame->func) || clvalue(calleeFrame->func)->isC)
-        luaG_runerror(L, "strict AOT call did not install a Luau callee frame");
+        aotFault(L, "call did not install a Luau callee frame");
 
     Closure *callee = clvalue(calleeFrame->func);
     const LuaucRuntimeProtoV1 *metadata =
         callee->l.p ? static_cast<const LuaucRuntimeProtoV1 *>(callee->l.p->execdata) : nullptr;
     if (!rememberValidAotProto(callee->l.p, metadata))
-        luaG_runerror(L, "strict AOT call rejected missing callee metadata");
+        aotFault(L, "call rejected missing callee metadata");
     if (callee->nupvalues != metadata->nups)
-        luaG_runerror(L, "strict AOT call rejected callee closure shape");
+        aotFault(L, "call rejected callee closure shape");
 
     validateActiveAotEntry(L, metadata, "nested entry");
     const uint32_t status = metadata->entry(L, metadata);
@@ -2566,11 +2591,11 @@ static uint32_t callAotFunction(lua_State *L, StkId function, int32_t resultCoun
         luaC_checkGC(L);
         return LUAUC_RUNTIME_V1_OK;
     case LUAUC_RUNTIME_V1_UNSUPPORTED_TYPE:
-        luaG_runerror(L, "strict AOT nested numeric tier received an unsupported value type");
+        aotFault(L, "nested numeric tier received an unsupported value type");
     case LUAUC_RUNTIME_V1_YIELDED:
         if (!validAotSuspension(L))
-            luaG_runerror(
-                L, "strict AOT nested call reported yield without an installed continuation");
+            aotFault(
+                L, "nested call reported yield without an installed continuation");
         return LUAUC_RUNTIME_V1_YIELDED;
     default:
         raiseGeneratedStatus(L, status, "nested function");
@@ -2580,26 +2605,26 @@ static uint32_t callAotFunction(lua_State *L, StkId function, int32_t resultCoun
 extern "C" uint32_t luauc_runtime_v1_call(lua_State *L, uint32_t functionRegister,
                                         int32_t parameterCount, int32_t resultCount) {
     if (!L || !L->ci || !isLua(L->ci))
-        luaG_runerror(L, "strict AOT call helper entered without an active Luau frame");
+        aotFault(L, "call helper entered without an active Luau frame");
     if (parameterCount < LUAUC_RUNTIME_V1_MULTRET || resultCount < LUAUC_RUNTIME_V1_MULTRET)
-        luaG_runerror(L, "strict AOT call rejected %d parameters and %d results", parameterCount,
+        aotFault(L, "call rejected %d parameters and %d results", parameterCount,
                       resultCount);
 
     Closure *caller = clvalue(L->ci->func);
     Proto *callerProto = caller->l.p;
     if (functionRegister >= callerProto->maxstacksize)
-        luaG_runerror(L, "strict AOT call target is outside the compiled caller frame");
+        aotFault(L, "call target is outside the compiled caller frame");
 
     StkId function = L->base + functionRegister;
     if (parameterCount == LUAUC_RUNTIME_V1_MULTRET) {
         if (L->top < function + 1)
-            luaG_runerror(L, "strict AOT dynamic call starts above the live stack top");
+            aotFault(L, "dynamic call starts above the live stack top");
     } else if (uint32_t(parameterCount) >= uint32_t(callerProto->maxstacksize) - functionRegister) {
-        luaG_runerror(L, "strict AOT fixed call arguments exceed the compiled caller frame");
+        aotFault(L, "fixed call arguments exceed the compiled caller frame");
     }
     if (resultCount != LUAUC_RUNTIME_V1_MULTRET &&
         uint32_t(resultCount) > uint32_t(callerProto->maxstacksize) - functionRegister)
-        luaG_runerror(L, "strict AOT fixed call results exceed the compiled caller frame");
+        aotFault(L, "fixed call results exceed the compiled caller frame");
 
     // A dynamic call consumes the exact live range established by a preceding multi-return
     // operation. Fixed calls cut L->top back to their declared arguments so unrelated registers do
@@ -2617,9 +2642,9 @@ extern "C" uint32_t luauc_runtime_v1_forg_loop_call(lua_State *L, uint32_t baseR
     const uint32_t variableCount = forgLoopVariableCount(L, aux, "generic iterator call");
     const uint32_t requiredRegisters = variableCount + 3 > 5 ? variableCount + 3 : 5;
     if (baseRegister > frameSize || requiredRegisters > frameSize - baseRegister)
-        luaG_runerror(L, "strict AOT generic iterator call exceeds the compiled frame");
+        aotFault(L, "generic iterator call exceeds the compiled frame");
     if (L->base + baseRegister + requiredRegisters > L->top)
-        luaG_runerror(L, "strict AOT generic iterator call requires live result registers");
+        aotFault(L, "generic iterator call requires live result registers");
 
     TValue *iterator = L->base + baseRegister;
 
@@ -2647,12 +2672,12 @@ extern "C" uint32_t luauc_runtime_v1_forg_loop_call(lua_State *L, uint32_t baseR
     if (yielded) {
         if (!(caller->flags & LUA_CALLINFO_OPYIELD) || !validNativeSuspensionFrame(caller) ||
             !validAotSuspension(L))
-            luaG_runerror(L, "strict AOT iterator yielded without a resumable OPYIELD frame");
+            aotFault(L, "iterator yielded without a resumable OPYIELD frame");
         return LUAUC_RUNTIME_V1_YIELDED;
     }
 
     if (L->status != LUA_OK || L->ci != caller || (caller->flags & LUA_CALLINFO_OPYIELD))
-        luaG_runerror(L, "strict AOT iterator returned with inconsistent call state");
+        aotFault(L, "iterator returned with inconsistent call state");
     return LUAUC_RUNTIME_V1_OK;
 }
 
@@ -2663,7 +2688,7 @@ extern "C" uint32_t luauc_runtime_v1_forg_loop_finish(lua_State *L, uint32_t bas
     const uint32_t variableCount = forgLoopVariableCount(L, aux, "generic iterator finish");
     const uint32_t requiredRegisters = variableCount + 3 > 5 ? variableCount + 3 : 5;
     if (baseRegister > frameSize || requiredRegisters > frameSize - baseRegister)
-        luaG_runerror(L, "strict AOT generic iterator finish exceeds the compiled frame");
+        aotFault(L, "generic iterator finish exceeds the compiled frame");
 
     // A synchronous fixed-result call has restored the caller frame. Reset its canonical live top,
     // then derive every address from the possibly relocated base before publishing result one as
@@ -2671,7 +2696,7 @@ extern "C" uint32_t luauc_runtime_v1_forg_loop_finish(lua_State *L, uint32_t bas
     L->top = L->ci->top;
     TValue *iterator = L->base + baseRegister;
     if (iterator + requiredRegisters > L->top)
-        luaG_runerror(L, "strict AOT generic iterator finish lost its result registers");
+        aotFault(L, "generic iterator finish lost its result registers");
     setobj2s(L, iterator + 2, iterator + 3);
     return ttisnil(iterator + 3) ? 0 : 1;
 }
@@ -2679,7 +2704,7 @@ extern "C" uint32_t luauc_runtime_v1_forg_loop_finish(lua_State *L, uint32_t bas
 extern "C" void *luauc_runtime_v1_new_userdata(lua_State *L, uint32_t byteSize, uint32_t userTag) {
     activeAotFrameProto(L, "userdata allocation");
     if (userTag >= LUA_UTAG_LIMIT)
-        luaG_runerror(L, "strict AOT userdata allocation rejected tag %u", userTag);
+        aotFault(L, "userdata allocation rejected tag %u", userTag);
 
     // The backend fuses the exact preceding CHECK_GC into this boundary so no raw allocation
     // pointer can exist across a collector assist. After the assist, perform the pinned allocation
@@ -2698,10 +2723,10 @@ extern "C" uint32_t luauc_runtime_v1_check_userdata_tag(lua_State *L, const void
                                                       uint32_t expectedTag) {
     activeAotFrameProto(L, "userdata tag guard");
     if (expectedTag >= LUA_UTAG_LIMIT)
-        luaG_runerror(L, "strict AOT userdata tag guard rejected tag %u", expectedTag);
+        aotFault(L, "userdata tag guard rejected tag %u", expectedTag);
     const Udata *userdata = static_cast<const Udata *>(userdataObject);
     if (!userdata || userdata->tt != LUA_TUSERDATA)
-        luaG_runerror(L, "strict AOT userdata tag guard lost validated pointer provenance");
+        aotFault(L, "userdata tag guard lost validated pointer provenance");
     return userdata->tag == expectedTag;
 }
 
@@ -2710,12 +2735,12 @@ extern "C" void luauc_runtime_v1_set_userdata_metatable(lua_State *L, void *owne
     Proto *proto = activeAotFrameProto(L, "userdata metatable store");
     TValue *source = activeAotRegister(L, proto, sourceRegister, "userdata metatable store");
     if (source >= L->top)
-        luaG_runerror(L, "strict AOT userdata metatable store requires a published source register");
+        aotFault(L, "userdata metatable store requires a published source register");
     Udata *userdata = static_cast<Udata *>(ownerPointer);
     if (!userdata || userdata->tt != LUA_TUSERDATA)
-        luaG_runerror(L, "strict AOT userdata metatable store lost owner provenance");
+        aotFault(L, "userdata metatable store lost owner provenance");
     if (!ttistable(source))
-        luaG_runerror(L, "strict AOT userdata metatable store requires a table");
+        aotFault(L, "userdata metatable store requires a table");
     userdata->metatable = hvalue(source);
 }
 
@@ -2725,9 +2750,9 @@ extern "C" void luauc_runtime_v1_table_store(lua_State *L, uint32_t tableRegiste
     LuaTable *table = activeAotPlainTable(L, proto, tableRegister, true, "table store");
     TValue *source = activeAotRegister(L, proto, sourceRegister, "table store");
     if (source >= L->top || index == 0)
-        luaG_runerror(L, "strict AOT table store requires a published source and a 1-based index");
+        aotFault(L, "table store requires a published source and a 1-based index");
     if (index > INT_MAX)
-        luaG_runerror(L, "strict AOT table store rejected index %u", index);
+        aotFault(L, "table store rejected index %u", index);
     TValue *destination = luaH_setnum(L, table, int(index));
     source = L->base + sourceRegister;
     setobj2t(L, destination, source);
@@ -2890,11 +2915,11 @@ extern "C" void luauc_runtime_v1_barrier_object(lua_State *L, void *ownerPointer
     Proto *proto = activeAotFrameProto(L, "object barrier");
     TValue *source = activeAotRegister(L, proto, sourceRegister, "object barrier");
     if (source >= L->top)
-        luaG_runerror(L, "strict AOT object barrier requires a published source register");
+        aotFault(L, "object barrier requires a published source register");
 
     GCObject *owner = static_cast<GCObject *>(ownerPointer);
     if (!owner || owner->gch.tt < LUA_TSTRING)
-        luaG_runerror(L, "strict AOT object barrier lost validated owner provenance");
+        aotFault(L, "object barrier lost validated owner provenance");
     if (iscollectable(source) && isblack(owner) && iswhite(gcvalue(source)))
         luaC_barrierf(L, owner, gcvalue(source));
 }
@@ -2903,7 +2928,7 @@ extern "C" void luauc_runtime_v1_barrier_table_back(lua_State *L, void *tablePoi
     activeAotFrameProto(L, "table backward barrier");
     LuaTable *table = static_cast<LuaTable *>(tablePointer);
     if (!table || table->tt != LUA_TTABLE)
-        luaG_runerror(L, "strict AOT table backward barrier lost validated table provenance");
+        aotFault(L, "table backward barrier lost validated table provenance");
     luaC_barrierfast(L, table);
 }
 
@@ -2912,10 +2937,10 @@ extern "C" void luauc_runtime_v1_barrier_table_forward(lua_State *L, void *table
     Proto *proto = activeAotFrameProto(L, "table forward barrier");
     TValue *source = activeAotRegister(L, proto, sourceRegister, "table forward barrier");
     if (source >= L->top)
-        luaG_runerror(L, "strict AOT table forward barrier requires a published source register");
+        aotFault(L, "table forward barrier requires a published source register");
     LuaTable *table = static_cast<LuaTable *>(tablePointer);
     if (!table || table->tt != LUA_TTABLE)
-        luaG_runerror(L, "strict AOT table forward barrier lost validated table provenance");
+        aotFault(L, "table forward barrier lost validated table provenance");
     luaC_barriert(L, table, source);
 }
 
@@ -2931,10 +2956,10 @@ extern "C" void *luauc_runtime_v1_slot_node_addr(lua_State *L, void *tablePointe
     Proto *proto = activeAotFrameProto(L, "slot node address");
     LuaTable *table = static_cast<LuaTable *>(tablePointer);
     if (!table || table->tt != LUA_TTABLE)
-        luaG_runerror(L, "strict AOT slot node address lost table provenance");
+        aotFault(L, "slot node address lost table provenance");
     if (proto->sizek < 0 || keyConstant >= uint32_t(proto->sizek) ||
         !ttisstring(&proto->k[keyConstant]))
-        luaG_runerror(L, "strict AOT slot node address rejected key constant %u", keyConstant);
+        aotFault(L, "slot node address rejected key constant %u", keyConstant);
 
     // The native backend reads the mutable bytecode cache. AOT Protos deliberately have no
     // bytecode, so start at the string's deterministic main position. CHECK_SLOT_MATCH preserves
@@ -2949,10 +2974,10 @@ extern "C" uint32_t luauc_runtime_v1_node_slot_match(lua_State *L, void *nodePoi
     Proto *proto = activeAotFrameProto(L, "node slot match");
     LuaNode *node = static_cast<LuaNode *>(nodePointer);
     if (!node)
-        luaG_runerror(L, "strict AOT node slot match lost node provenance");
+        aotFault(L, "node slot match lost node provenance");
     if (proto->sizek < 0 || keyConstant >= uint32_t(proto->sizek) ||
         !ttisstring(&proto->k[keyConstant]))
-        luaG_runerror(L, "strict AOT node slot match rejected key constant %u", keyConstant);
+        aotFault(L, "node slot match rejected key constant %u", keyConstant);
     TString *key = tsvalue(&proto->k[keyConstant]);
     return ttisstring(gkey(node)) && tsvalue(gkey(node)) == key && !ttisnil(gval(node));
 }
@@ -2961,9 +2986,9 @@ extern "C" void *luauc_runtime_v1_try_get_tm(lua_State *L, void *tablePointer, u
     activeAotFrameProto(L, "tag method probe");
     LuaTable *table = static_cast<LuaTable *>(tablePointer);
     if (!table || table->tt != LUA_TTABLE)
-        luaG_runerror(L, "strict AOT tag method probe lost table provenance");
+        aotFault(L, "tag method probe lost table provenance");
     if (event >= uint32_t(TM_N))
-        luaG_runerror(L, "strict AOT tag method probe rejected event %u", event);
+        aotFault(L, "tag method probe rejected event %u", event);
     return const_cast<TValue *>(fasttm(L, table->metatable, TMS(event)));
 }
 
@@ -2971,7 +2996,7 @@ extern "C" uint32_t luauc_runtime_v1_check_node_no_next(lua_State *L, void *node
     activeAotFrameProto(L, "node no-next guard");
     LuaNode *node = static_cast<LuaNode *>(nodePointer);
     if (!node)
-        luaG_runerror(L, "strict AOT node no-next guard lost node provenance");
+        aotFault(L, "node no-next guard lost node provenance");
     return gnext(node) != 0;
 }
 
@@ -2979,7 +3004,7 @@ extern "C" uint32_t luauc_runtime_v1_check_node_value(lua_State *L, void *nodePo
     activeAotFrameProto(L, "node value guard");
     LuaNode *node = static_cast<LuaNode *>(nodePointer);
     if (!node)
-        luaG_runerror(L, "strict AOT node value guard lost node provenance");
+        aotFault(L, "node value guard lost node provenance");
     return ttisnil(gval(node));
 }
 
@@ -2990,7 +3015,7 @@ extern "C" uint32_t luauc_runtime_v1_closure_matches_proto_id(lua_State *L,
     TValue *value = activeAotRegister(L, proto, closureRegister,
                                       "closure Proto identity guard");
     if (value >= L->top)
-        luaG_runerror(L, "strict AOT closure Proto identity guard requires a published register");
+        aotFault(L, "closure Proto identity guard requires a published register");
     if (!ttisfunction(value))
         return 0;
     Closure *closure = clvalue(value);
@@ -3002,7 +3027,7 @@ extern "C" uint32_t luauc_runtime_v1_check_readonly(lua_State *L, void *tablePoi
     activeAotFrameProto(L, "readonly guard");
     LuaTable *table = static_cast<LuaTable *>(tablePointer);
     if (!table || table->tt != LUA_TTABLE)
-        luaG_runerror(L, "strict AOT readonly guard lost table provenance");
+        aotFault(L, "readonly guard lost table provenance");
     if (table->readonly && raise != 0)
         luaG_readonlyerror(L);
     return table->readonly ? 1u : 0u;
@@ -3010,14 +3035,14 @@ extern "C" uint32_t luauc_runtime_v1_check_readonly(lua_State *L, void *tablePoi
 
 extern "C" void luauc_runtime_v1_prep_varargs(lua_State *L, uint32_t fixedParameterCount) {
     if (!L || !L->ci || !isLua(L->ci))
-        luaG_runerror(L, "strict AOT PREPVARARGS entered without an active Luau frame");
+        aotFault(L, "PREPVARARGS entered without an active Luau frame");
 
     CallInfo *ci = L->ci;
     Closure *closure = clvalue(ci->func);
     Proto *proto = closure->l.p;
     if (!proto->is_vararg || fixedParameterCount != proto->numparams || ci->base != ci->func + 1 ||
         L->top < ci->base + fixedParameterCount)
-        luaG_runerror(L, "strict AOT PREPVARARGS rejected the active frame shape");
+        aotFault(L, "PREPVARARGS rejected the active frame shape");
 
     // Match LOP_PREPVARARGS: reserve the relocated frame first, then reload every stack pointer
     // because luaD_checkstack may move the stack. The original argument range remains rooted.
@@ -3039,20 +3064,20 @@ extern "C" void luauc_runtime_v1_prep_varargs(lua_State *L, uint32_t fixedParame
 static uint32_t varargCount(lua_State *L, Proto *proto) {
     ptrdiff_t count = L->base - L->ci->func - proto->numparams - 1;
     if (count < 0 || uint64_t(count) > UINT32_MAX)
-        luaG_runerror(L, "strict AOT GETVARARGS rejected the active frame shape");
+        aotFault(L, "GETVARARGS rejected the active frame shape");
     return uint32_t(count);
 }
 
 extern "C" void luauc_runtime_v1_get_varargs_fixed(lua_State *L, uint32_t destinationRegister,
                                                  uint32_t resultCount) {
     if (!L || !L->ci || !isLua(L->ci))
-        luaG_runerror(L, "strict AOT GETVARARGS entered without an active Luau frame");
+        aotFault(L, "GETVARARGS entered without an active Luau frame");
 
     Closure *closure = clvalue(L->ci->func);
     Proto *proto = closure->l.p;
     if (!proto->is_vararg || destinationRegister > proto->maxstacksize ||
         resultCount > uint32_t(proto->maxstacksize) - destinationRegister)
-        luaG_runerror(L, "strict AOT fixed GETVARARGS exceeds the compiled frame");
+        aotFault(L, "fixed GETVARARGS exceeds the compiled frame");
 
     uint32_t count = varargCount(L, proto);
     uint32_t copied = count < resultCount ? count : resultCount;
@@ -3065,16 +3090,16 @@ extern "C" void luauc_runtime_v1_get_varargs_fixed(lua_State *L, uint32_t destin
 
 extern "C" void luauc_runtime_v1_get_varargs_multret(lua_State *L, uint32_t destinationRegister) {
     if (!L || !L->ci || !isLua(L->ci))
-        luaG_runerror(L, "strict AOT GETVARARGS entered without an active Luau frame");
+        aotFault(L, "GETVARARGS entered without an active Luau frame");
 
     Closure *closure = clvalue(L->ci->func);
     Proto *proto = closure->l.p;
     if (!proto->is_vararg || destinationRegister > proto->maxstacksize)
-        luaG_runerror(L, "strict AOT dynamic GETVARARGS starts outside the compiled frame");
+        aotFault(L, "dynamic GETVARARGS starts outside the compiled frame");
 
     uint32_t count = varargCount(L, proto);
     if (count > INT_MAX)
-        luaG_runerror(L, "strict AOT dynamic GETVARARGS count exceeds the runtime limit");
+        aotFault(L, "dynamic GETVARARGS count exceeds the runtime limit");
 
     // Match LOP_GETVARARGS B=0. Stack growth can relocate both the vararg source and destination,
     // so compute the count first and reload all pointers afterward.
@@ -3136,7 +3161,7 @@ static void raiseCachedModuleFailure(lua_State *L, int originalTop, int recordIn
     if (resetForRetry)
         setModuleRecordStatus(L, recordIndex, MODULE_UNINITIALIZED);
     lua_settop(L, originalTop);
-    luaG_runerror(L, "strict AOT module %u initialization failed: %s", moduleId,
+    luaG_runerror(L, "a required module failed while it was loading: %s",
                   message ? message : "unknown error");
 }
 
@@ -3195,18 +3220,18 @@ extern "C" void luauc_runtime_v1_host_module_missing(lua_State *L, const char *n
 extern "C" uint32_t luauc_runtime_v1_require_static(lua_State *L, uint32_t destinationRegister,
                                                   uint32_t targetModuleId) {
     if (!L || !L->ci || !isLua(L->ci))
-        luaG_runerror(L, "strict AOT static require entered without an active Luau frame");
+        aotFault(L, "static require entered without an active Luau frame");
 
     Closure *caller = clvalue(L->ci->func);
     Proto *callerProto = caller->l.p;
     if (destinationRegister >= callerProto->maxstacksize)
-        luaG_runerror(L, "strict AOT static require destination is outside the compiled frame");
+        aotFault(L, "static require destination is outside the compiled frame");
     if (!lua_checkstack(L, 8))
-        luaG_runerror(L, "strict AOT static require could not reserve runtime stack space");
+        luaG_runerror(L, "stack overflow (require could not reserve stack space)");
 
     const int originalTop = lua_gettop(L);
     if (!pushModuleRecord(L, targetModuleId))
-        luaG_runerror(L, "strict AOT static require rejected module %u", targetModuleId);
+        aotFault(L, "static require rejected module %u", targetModuleId);
     const int recordIndex = lua_gettop(L);
     int status = moduleRecordStatus(L, recordIndex);
 
@@ -3225,20 +3250,20 @@ extern "C" uint32_t luauc_runtime_v1_require_static(lua_State *L, uint32_t desti
     }
     if (status != MODULE_UNINITIALIZED) {
         lua_settop(L, originalTop);
-        luaG_runerror(L, "strict AOT module %u has invalid initialization state", targetModuleId);
+        aotFault(L, "module %u has invalid initialization state", targetModuleId);
     }
 
     lua_rawgeti(L, recordIndex, 1);
     if (!lua_isfunction(L, -1) || clvalue(L->top - 1)->isC) {
         lua_settop(L, originalTop);
-        luaG_runerror(L, "strict AOT module %u has no compiled root closure", targetModuleId);
+        aotFault(L, "module %u has no compiled root closure", targetModuleId);
     }
     Proto *moduleProto = clvalue(L->top - 1)->l.p;
     const LuaucRuntimeProtoV1 *metadata =
         moduleProto ? static_cast<const LuaucRuntimeProtoV1 *>(moduleProto->execdata) : nullptr;
     if (!validAotProto(metadata)) {
         lua_settop(L, originalTop);
-        luaG_runerror(L, "strict AOT module %u root metadata is invalid", targetModuleId);
+        aotFault(L, "module %u root metadata is invalid", targetModuleId);
     }
 
     // Static require caches only successful initializers. Discard a stale error from a previous
@@ -3284,7 +3309,7 @@ extern "C" uint32_t luauc_runtime_v1_require_static(lua_State *L, uint32_t desti
         raiseCachedModuleFailure(L, originalTop, recordIndex, targetModuleId, true);
     if (moduleRecordStatus(L, recordIndex) != MODULE_INITIALIZING) {
         lua_settop(L, originalTop);
-        luaG_runerror(L, "strict AOT module %u changed initialization state while executing",
+        aotFault(L, "module %u changed initialization state while executing",
                       targetModuleId);
     }
 
@@ -3550,7 +3575,7 @@ static void materializeOneAotImport(lua_State *L, Proto *proto, uint32_t constan
         const int oldTop = lua_gettop(L);
         const int status = luaD_pcall(L, &ResolveImport::run, &resolved, savestack(L, L->top), 0);
         if (oldTop + 1 != lua_gettop(L))
-            luaG_runerror(L, "strict AOT import %u resolution left an unbalanced stack", constantId);
+            aotFault(L, "import %u resolution left an unbalanced stack", constantId);
         if (status != 0)
             setnilvalue(L->top - 1);
     } else {
@@ -3584,7 +3609,7 @@ static void materializeAotClosureConstants(lua_State *L, Proto *parent,
             continue;
         Proto *child = findDirectAotChild(parent, constant.payload0);
         if (!child)
-            luaG_runerror(L, "strict AOT closure constant %u is not a direct child", constant.payload0);
+            aotFault(L, "closure constant %u is not a direct child", constant.payload0);
         LuaTable *parentEnv = L->gt;
         Closure *kcl = luaF_newLclosure(L, child->nups, parentEnv, child);
         kcl->preload = child->nups == 0 ? 0 : 1;
@@ -3759,9 +3784,122 @@ extern "C" uint32_t luauc_runtime_v1_push_root(lua_State *L, const LuaucRuntimeP
     return LUAUC_RUNTIME_V1_OK;
 }
 
+// The debug blob of the pushed program. One linked artifact holds one program, so every VM state
+// of the instance shares it. It is read only while a run-time error message is built.
+static const uint8_t *gDebugBlob = nullptr;
+static uint32_t gDebugBlobSize = 0;
+// The packed blob as the program stores it, until the first error message unpacks it.
+static const uint8_t *gDebugPacked = nullptr;
+static uint32_t gDebugPackedSize = 0;
+
+static uint32_t debugRead32(const uint8_t *at) {
+    uint32_t value;
+    memcpy(&value, at, sizeof(value));
+    return value;
+}
+
+// Returns the debug record of an AOT Proto, or null. Every offset the Luau error formatter follows
+// is checked here once, so a damaged blob removes names and never reads outside the blob.
+// Unpacks the debug blob (see LuaucRuntimeProgramV1::debug). Every read and write is checked. A
+// damaged blob leaves no debug data, so errors lose operand names and nothing else changes.
+static void unpackDebugBlob() {
+    const uint8_t *packed = gDebugPacked;
+    const uint32_t packedSize = gDebugPackedSize;
+    gDebugPacked = nullptr;
+    gDebugPackedSize = 0;
+    if (!packed || packedSize < 8 || debugRead32(packed) != LUAUC_AOT_DEBUG_V1_PACKED_MAGIC)
+        return;
+    const uint32_t size = debugRead32(packed + 4);
+    if (size == 0 || size > LUAUC_AOT_DEBUG_V1_MAX_SIZE)
+        return;
+    uint8_t *output = static_cast<uint8_t *>(malloc(size));
+    if (!output)
+        return;
+    uint32_t in = 8;
+    uint32_t out = 0;
+    bool valid = true;
+    while (valid && in < packedSize && out < size) {
+        const uint8_t token = packed[in++];
+        if (token < 0x80) {
+            const uint32_t count = uint32_t(token) + 1;
+            valid = count <= packedSize - in && count <= size - out;
+            if (valid) {
+                memcpy(output + out, packed + in, count);
+                in += count;
+                out += count;
+            }
+        } else {
+            const uint32_t count = uint32_t(token & 0x7f) + 4;
+            valid = packedSize - in >= 2 && count <= size - out;
+            if (valid) {
+                const uint32_t distance = uint32_t(packed[in]) | (uint32_t(packed[in + 1]) << 8);
+                in += 2;
+                valid = distance != 0 && distance <= out;
+                // The source and the destination can overlap, so copy byte by byte.
+                for (uint32_t index = 0; valid && index < count; ++index, ++out)
+                    output[out] = output[out - distance];
+            }
+        }
+    }
+    if (!valid || in != packedSize || out != size) {
+        free(output);
+        return;
+    }
+    gDebugBlob = output;
+    gDebugBlobSize = size;
+}
+
+extern "C" const unsigned char *luauc_runtime_v1_debug_record(lua_State *L, const Proto *proto,
+                                                             const unsigned char **blob) {
+    (void)L;
+    if (gDebugPacked)
+        unpackDebugBlob();
+    const uint8_t *data = gDebugBlob;
+    const uint32_t size = gDebugBlobSize;
+    if (!data || !proto || !blob || size < LUAUC_AOT_DEBUG_V1_HEADER_SIZE ||
+        debugRead32(data) != LUAUC_AOT_DEBUG_V1_MAGIC)
+        return nullptr;
+    const uint32_t count = debugRead32(data + 4);
+    const uint32_t id = proto->funid;
+    if (id >= count || count > (size - LUAUC_AOT_DEBUG_V1_HEADER_SIZE) / LUAUC_AOT_DEBUG_V1_PROTO_SIZE)
+        return nullptr;
+    const uint8_t *record = data + LUAUC_AOT_DEBUG_V1_HEADER_SIZE + size_t(id) * LUAUC_AOT_DEBUG_V1_PROTO_SIZE;
+    const uint32_t codeOffset = debugRead32(record + 0);
+    const uint32_t codeCount = debugRead32(record + 4);
+    const uint32_t linesOffset = debugRead32(record + 8);
+    const uint32_t localsOffset = debugRead32(record + 12);
+    const uint32_t localCount = debugRead32(record + 16);
+    const uint32_t upvaluesOffset = debugRead32(record + 20);
+    const uint32_t upvalueCount = debugRead32(record + 24);
+    auto spanFits = [size](uint32_t offset, uint32_t items, uint32_t itemSize) {
+        return offset <= size && items <= (size - offset) / itemSize;
+    };
+    auto nameFits = [data, size](uint32_t offset) {
+        return offset < size && memchr(data + offset, 0, size - offset) != nullptr;
+    };
+    if (codeCount > uint32_t(INT_MAX) || !spanFits(codeOffset, codeCount, 4) ||
+        !spanFits(linesOffset, codeCount, 4) ||
+        !spanFits(localsOffset, localCount, LUAUC_AOT_DEBUG_V1_LOCAL_SIZE) ||
+        !spanFits(upvaluesOffset, upvalueCount, 4))
+        return nullptr;
+    const uint32_t nameOffset = debugRead32(record + 28);
+    if (nameOffset != 0 && !nameFits(nameOffset))
+        return nullptr;
+    for (uint32_t index = 0; index < localCount; ++index)
+        if (!nameFits(debugRead32(data + localsOffset + size_t(index) * LUAUC_AOT_DEBUG_V1_LOCAL_SIZE)))
+            return nullptr;
+    for (uint32_t index = 0; index < upvalueCount; ++index)
+        if (!nameFits(debugRead32(data + upvaluesOffset + size_t(index) * 4)))
+            return nullptr;
+    *blob = data;
+    return record;
+}
+
 extern "C" uint32_t luauc_runtime_v1_push_program(lua_State *L, const LuaucRuntimeProgramV1 *program,
                                                 const char *source, size_t sourceSize) {
-    const bool hasExtendedProgram = program && program->struct_size == LUAUC_AOT_PROGRAM_V1_SIZE;
+    const bool hasDebugProgram = program && program->struct_size == LUAUC_AOT_PROGRAM_V1_SIZE;
+    const bool hasExtendedProgram =
+        hasDebugProgram || (program && program->struct_size == LUAUC_AOT_PROGRAM_V1_MODULES_SIZE);
     const bool hasLegacyProgram =
         program && program->struct_size == LUAUC_AOT_PROGRAM_V1_LEGACY_SIZE;
     if (!L || !program || !source || sourceSize == 0 || !program->protos ||
@@ -3771,6 +3909,14 @@ extern "C" uint32_t luauc_runtime_v1_push_program(lua_State *L, const LuaucRunti
         memcmp(program->layout_sha256, luauc_runtime_v1_layout_sha256,
                sizeof(program->layout_sha256)) != 0)
         return LUAUC_RUNTIME_V1_INTERNAL_ERROR;
+
+    // A second state of the same program keeps the blob that the first state unpacked.
+    const uint8_t *packedDebug =
+        hasDebugProgram && program->debug && program->debug_size != 0 ? program->debug : nullptr;
+    if (packedDebug != gDebugPacked && !(gDebugBlob && packedDebug)) {
+        gDebugPacked = packedDebug;
+        gDebugPackedSize = packedDebug ? program->debug_size : 0;
+    }
 
     const uint32_t moduleCount = hasExtendedProgram ? program->module_count : 0;
     if ((moduleCount == 0 && hasExtendedProgram &&
@@ -3841,19 +3987,19 @@ extern "C" uint32_t luauc_runtime_v1_push_program(lua_State *L, const LuaucRunti
             sourceName = luaS_newlstr(L, module->source_name, module->source_name_size);
         }
         if (!sourceName)
-            luaG_runerror(L, "strict AOT Proto %d has no owning module source", id);
+            aotFault(L, "Proto %d has no owning module source", id);
         protos[id] = luaF_newproto(L);
         initializeAotProto(L, protos[id], &program->protos[id], sourceName);
         if (program->protos[id].parent_id != LUAUC_RUNTIME_V1_NO_ID)
             childCounts[program->protos[id].parent_id]++;
     }
     if (sourceModuleId != moduleCount)
-        luaG_runerror(L, "strict AOT program did not publish every module source");
+        aotFault(L, "program did not publish every module source");
 
     for (int id = 0; id < protoCount; ++id) {
         const uint32_t count = childCounts[id];
         if (count > INT_MAX)
-            luaG_runerror(L, "strict AOT Proto child count exceeds runtime limit");
+            aotFault(L, "Proto child count exceeds runtime limit");
         if (count != 0) {
             protos[id]->p = luaM_newarray(L, int(count), Proto *, protos[id]->memcat);
             protos[id]->sizep = int(count);
@@ -3881,13 +4027,13 @@ extern "C" uint32_t luauc_runtime_v1_push_program(lua_State *L, const LuaucRunti
 
 extern "C" void luauc_runtime_v1_enter(lua_State *L) {
     if (!L || !L->ci || !isLua(L->ci))
-        luaG_runerror(L, "strict AOT entered without an active Luau frame");
+        aotFault(L, "entered without an active Luau frame");
 
     Closure *closure = clvalue(L->ci->func);
     Proto *proto = closure->l.p;
     const LuaucRuntimeProtoV1 *metadata = static_cast<const LuaucRuntimeProtoV1 *>(proto->execdata);
     if (!rememberValidAotProto(proto, metadata))
-        luaG_runerror(L, "strict AOT metadata ABI/layout mismatch");
+        aotFault(L, "metadata ABI/layout mismatch");
 
     validateActiveAotEntry(L, metadata, "runtime entry");
     uint32_t status = metadata->entry(L, metadata);
@@ -3902,7 +4048,7 @@ extern "C" void luauc_runtime_v1_enter(lua_State *L) {
             uint32_t entryModuleId = 0;
 
             if (!lua_checkstack(L, 4))
-                luaG_runerror(L, "strict AOT entry completion could not reserve runtime stack space");
+                luaG_runerror(L, "stack overflow (the entry module could not reserve stack space)");
 
             if (pushEntryModuleRecord(L, proto, &entryModuleId)) {
                 const int recordIndex = lua_gettop(L);
@@ -3911,7 +4057,7 @@ extern "C" void luauc_runtime_v1_enter(lua_State *L) {
                     raiseCachedModuleFailure(L, originalTop, recordIndex, entryModuleId, true);
                 if (moduleStatus != MODULE_INITIALIZING) {
                     lua_settop(L, originalTop);
-                    luaG_runerror(L, "strict AOT entry module %u has invalid completion state",
+                    aotFault(L, "entry module %u has invalid completion state",
                                   entryModuleId);
                 }
                 if (resultCount == 1) {
@@ -3933,10 +4079,10 @@ extern "C" void luauc_runtime_v1_enter(lua_State *L) {
         return;
     }
     case LUAUC_RUNTIME_V1_UNSUPPORTED_TYPE:
-        luaG_runerror(L, "strict AOT numeric tier received an unsupported value type");
+        aotFault(L, "numeric tier received an unsupported value type");
     case LUAUC_RUNTIME_V1_YIELDED:
         if (!validAotSuspension(L))
-            luaG_runerror(L, "strict AOT entry reported yield without an installed continuation");
+            aotFault(L, "entry reported yield without an installed continuation");
         return;
     default:
         raiseGeneratedStatus(L, status, "generated function");
@@ -3946,9 +4092,9 @@ extern "C" void luauc_runtime_v1_enter(lua_State *L) {
 extern "C" void luauc_runtime_v1_finish_yielded_op(lua_State *L) {
     activeAotFrameProto(L, "yielded operation finish");
     if (!(L->ci->flags & LUA_CALLINFO_OPYIELD))
-        luaG_runerror(L, "strict AOT yielded operation finish requires OPYIELD state");
+        aotFault(L, "yielded operation finish requires OPYIELD state");
     if (aotContinuationId(L->ci) == 0)
-        luaG_runerror(L, "strict AOT yielded operation finish requires a continuation");
+        aotFault(L, "yielded operation finish requires a continuation");
 
     // Generated code owns the bounded continuation and operation-specific finish. This bridge
     // clears only upstream's scheduling flag; it never decodes a bytecode opcode or saved PC.

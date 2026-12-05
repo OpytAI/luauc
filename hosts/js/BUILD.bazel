@@ -126,6 +126,25 @@ js_test(
     },
 )
 js_test(
+    name = "diagnostics_test",
+    data = [
+        "diagnostics.test.mjs",
+        ":host",
+        "//compiler:compiler_wasm",
+        "//conformance/interpreter:pinned_interpreter",
+        "//profiles/embed:embed_v1_pack",
+        "//profiles/embed:embed_v1_profile",
+    ],
+    entry_point = "diagnostics.test.mjs",
+    env = {
+        "LUAUC_COMPILER_WASM": "$(rlocationpath //compiler:compiler_wasm)",
+        "LUAUC_EMBED_PACK": "$(rlocationpath //profiles/embed:embed_v1_pack)",
+        "LUAUC_EMBED_PROFILE": "$(rlocationpath //profiles/embed:embed_v1_profile)",
+        "LUAUC_PINNED_INTERPRETER": "$(rlocationpath //conformance/interpreter:pinned_interpreter)",
+    },
+)
+
+js_test(
     name = "runtime_pruning_test",
     data = [
         "runtime_pruning.test.mjs",

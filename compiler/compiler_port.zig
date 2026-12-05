@@ -32,7 +32,7 @@ fn writeResponse(writer: *std.Io.Writer, status: u32, diagnostic: []const u8, ar
 }
 
 fn reject(writer: *std.Io.Writer) !void {
-    try writeResponse(writer, 1, "InvalidArgument", &.{});
+    try writeResponse(writer, 1, "the request frame is empty, cut short, or larger than the port accepts [InvalidArgument]", &.{});
 }
 
 pub fn main(init: std.process.Init) u8 {

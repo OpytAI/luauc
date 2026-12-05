@@ -287,7 +287,37 @@ fn snapshotCompileUsage(bytes: []const u8) !struct { functions: u32, instruction
 }
 
 fn publishError(guest: *Guest, status: u32, err: anyerror) void {
-    publishDiagnostic(guest, status, @errorName(err));
+    var text: [320]u8 = undefined;
+    const stage: lower.diagnostics.Stage = switch (status) {
+        status_invalid_request, status_invalid_argument => .request,
+        status_link_failure => .link,
+        else => .other,
+    };
+    publishDiagnostic(guest, status, lower.diagnostics.describeStage(stage, @errorName(err), &text));
+}
+
+fn rejectedFormat(guest: *Guest, status: u32, comptime format: []const u8, arguments: anytype) Guest {
+    var text: [384]u8 = undefined;
+    const message = std.fmt.bufPrint(&text, format, arguments) catch "the program exceeds a luauc compile limit [ResourceLimit]";
+    return rejected(guest, status, message);
+}
+
+/// The chunk name of a module without the leading '@' or '=', for example "main.luau".
+fn displaySourceName(source_name: []const u8) []const u8 {
+    if (source_name.len != 0 and (source_name[0] == '@' or source_name[0] == '='))
+        return source_name[1..];
+    return source_name;
+}
+
+/// A Luau frontend diagnostic starts with ":<line>:". Put the module name in front.
+fn rejectedFrontend(guest: *Guest, module_id: u32, source_name: []const u8, diagnostic: []const u8) Guest {
+    var text: [1024]u8 = undefined;
+    const name = displaySourceName(source_name);
+    const message = if (diagnostic.len != 0 and diagnostic[0] == ':')
+        std.fmt.bufPrint(&text, "{s}{s}", .{ name, diagnostic }) catch diagnostic
+    else
+        std.fmt.bufPrint(&text, "{s}: {s}", .{ name, diagnostic }) catch diagnostic;
+    return rejectedFor(guest, status_frontend_failure, module_id, message);
 }
 fn writeU16(bytes: []u8, offset: usize, value: u16) void {
     bytes[offset] = @truncate(value);
@@ -383,9 +413,9 @@ fn rejectedError(guest: *Guest, status: u32, err: anyerror) Guest {
 
 pub fn compile(handle: u32, request: []const u8) Guest {
     var guest: Guest = .{};
-    if (request.len == 0) return rejected(&guest, status_invalid_argument, "InvalidArgument");
-    const slot = contextFor(handle) orelse return rejected(&guest, status_invalid_context, "InvalidContext");
-    const profile = runtime_profile.parse(slot.profile.?) catch return rejected(&guest, status_invalid_context, "InvalidStoredProfile");
+    if (request.len == 0) return rejectedError(&guest, status_invalid_argument, error.InvalidArgument);
+    const slot = contextFor(handle) orelse return rejectedError(&guest, status_invalid_context, error.InvalidContext);
+    const profile = runtime_profile.parse(slot.profile.?) catch return rejectedError(&guest, status_invalid_context, error.InvalidStoredProfile);
     const package = source_package.parse(
         request,
         snapshot_v1.production_identity.frontend_build.?,
@@ -400,11 +430,11 @@ pub fn compile(handle: u32, request: []const u8) Guest {
     guest.manifest_sha256 = package.manifest_sha256;
 
     if (profile.import_count > package.allowed_import_ceiling)
-        return rejected(&guest, status_resource_limit, "ResourceLimit");
+        return rejectedFormat(&guest, status_resource_limit, "the runtime profile needs {d} host imports and the compile request allows {d} [ResourceLimit: allowed_import_ceiling]", .{ profile.import_count, package.allowed_import_ceiling });
     if (featureCount(profile.feature_mask) > package.feature_ceiling)
-        return rejected(&guest, status_resource_limit, "ResourceLimit");
+        return rejectedFormat(&guest, status_resource_limit, "the runtime profile uses {d} optional features and the compile request allows {d} [ResourceLimit: feature_ceiling]", .{ featureCount(profile.feature_mask), package.feature_ceiling });
 
-    const sources = allocator.alloc(LivenessSource, package.module_count) catch return rejected(&guest, status_resource_limit, "source analysis allocation failed");
+    const sources = allocator.alloc(LivenessSource, package.module_count) catch return rejectedError(&guest, status_resource_limit, error.OutOfMemory);
     defer allocator.free(sources);
     var prune = package.coverage_level == 0;
     for (sources, 0..) |*source, index| {
@@ -412,14 +442,14 @@ pub fn compile(handle: u32, request: []const u8) Guest {
         source.* = .{ .name = module.name.ptr, .name_size = module.name.len, .source = module.content.ptr, .source_size = module.content.len };
         if (module.inline_plan_count != 0) prune = false;
         for (0..profile.host_module_count) |host_index| {
-            const host_name = profile.hostModule(@intCast(host_index)) catch return rejected(&guest, status_invalid_context, "InvalidStoredProfile");
+            const host_name = profile.hostModule(@intCast(host_index)) catch return rejectedError(&guest, status_invalid_context, error.InvalidStoredProfile);
             if (std.mem.eql(u8, module.name, host_name)) prune = false;
         }
     }
     if (prune) luauc_frontend_prune_package(sources.ptr, sources.len, package.entry_module_id);
     defer luauc_frontend_free_pruned(sources.ptr, sources.len);
 
-    const frontend_results = allocator.alloc(FrontendResult, package.module_count) catch return rejected(&guest, status_resource_limit, "frontend result allocation failed");
+    const frontend_results = allocator.alloc(FrontendResult, package.module_count) catch return rejectedError(&guest, status_resource_limit, error.OutOfMemory);
     defer allocator.free(frontend_results);
     @memset(frontend_results, .{});
     var compiled_count: usize = 0;
@@ -434,7 +464,7 @@ pub fn compile(handle: u32, request: []const u8) Guest {
         const frontend_status = if (module.inline_plan_count == 0)
             luauc_frontend_snapshot_v1_compile(sources[index].rewritten orelse module.content.ptr, module.content.len, module.source_name.ptr, module.source_name.len, package.coverage_level, frontend_result)
         else inlined: {
-            const plans = allocator.alloc(source_package.InlinePlan, module.inline_plan_count) catch return rejected(&guest, status_resource_limit, "inline plan allocation failed");
+            const plans = allocator.alloc(source_package.InlinePlan, module.inline_plan_count) catch return rejectedError(&guest, status_resource_limit, error.OutOfMemory);
             inline_plans = plans;
             for (plans, 0..) |*plan, plan_id|
                 plan.* = module.inlinePlan(@intCast(plan_id)) catch |err| return rejectedError(&guest, status_invalid_request, err);
@@ -442,20 +472,21 @@ pub fn compile(handle: u32, request: []const u8) Guest {
         };
         compiled_count += 1;
         if (frontend_result.size > package.compile_budget_bytes)
-            return rejectedFor(&guest, status_resource_limit, @intCast(index), "ResourceLimit");
+            return rejectedFormat(&guest, status_resource_limit, "{s}: the compiled form of this module is {d} bytes and the compile budget is {d} bytes [ResourceLimit: compile_budget_bytes]", .{ displaySourceName(module.source_name), frontend_result.size, package.compile_budget_bytes });
         if (frontend_status != 0 or frontend_result.status != 0 or frontend_result.data == null or frontend_result.size == 0) {
-            const diagnostic = if (frontend_result.diagnostic) |pointer| pointer[0..frontend_result.diagnostic_size] else "frontend compilation failed";
-            return rejectedFor(&guest, status_frontend_failure, @intCast(index), diagnostic);
+            const diagnostic = if (frontend_result.diagnostic) |pointer| pointer[0..frontend_result.diagnostic_size] else "the Luau frontend failed and gave no message. This is a fault of luauc, not an error in the program";
+            return rejectedFrontend(&guest, @intCast(index), module.source_name, diagnostic);
         }
         const usage = snapshotCompileUsage(frontend_result.data.?[0..frontend_result.size]) catch
-            return rejectedFor(&guest, status_frontend_failure, @intCast(index), "invalid frontend snapshot");
+            return rejectedFrontend(&guest, @intCast(index), module.source_name, "the frontend snapshot of this module is not valid. This is a fault of luauc, not an error in the program [InvalidSnapshot]");
         compile_functions = std.math.add(u32, compile_functions, usage.functions) catch
-            return rejected(&guest, status_resource_limit, "ResourceLimit");
+            return rejectedError(&guest, status_resource_limit, error.ResourceLimit);
         compile_instructions = std.math.add(u32, compile_instructions, usage.instructions) catch
-            return rejected(&guest, status_resource_limit, "ResourceLimit");
-        if (compile_functions > package.compile_budget_functions or
-            compile_instructions > package.compile_budget_instructions)
-            return rejectedFor(&guest, status_resource_limit, @intCast(index), "ResourceLimit");
+            return rejectedError(&guest, status_resource_limit, error.ResourceLimit);
+        if (compile_functions > package.compile_budget_functions)
+            return rejectedFormat(&guest, status_resource_limit, "{s}: the package has {d} functions up to this module and the compile budget is {d} functions [ResourceLimit: compile_budget_functions]", .{ displaySourceName(module.source_name), compile_functions, package.compile_budget_functions });
+        if (compile_instructions > package.compile_budget_instructions)
+            return rejectedFormat(&guest, status_resource_limit, "{s}: the package has {d} IR instructions up to this module and the compile budget is {d} instructions [ResourceLimit: compile_budget_instructions]", .{ displaySourceName(module.source_name), compile_instructions, package.compile_budget_instructions });
     }
     const snapshot_package = buildSnapshotPackage(package, frontend_results) catch |err| return rejectedError(&guest, status_resource_limit, err);
     defer allocator.free(snapshot_package);
@@ -465,7 +496,7 @@ pub fn compile(handle: u32, request: []const u8) Guest {
         const diagnostic = lower.diagnostics.published(@errorName(err));
         const failure = if (err == error.OutOfMemory or err == error.ResourceLimit)
             status_resource_limit
-        else if (std.mem.startsWith(u8, diagnostic, "InvalidHostModuleList"))
+        else if (err == error.InvalidHostModuleList)
             status_invalid_request
         else
             status_backend_failure;
@@ -483,11 +514,11 @@ pub fn compile(handle: u32, request: []const u8) Guest {
     }, err);
     if (linked.bytes.len > std.math.maxInt(u32) or linked.bytes.len > package.compile_budget_bytes) {
         allocator.free(linked.bytes);
-        return rejected(&guest, status_resource_limit, "artifact exceeds compile budget");
+        return rejectedFormat(&guest, status_resource_limit, "the linked artifact is {d} bytes and the compile budget is {d} bytes [ResourceLimit: compile_budget_bytes]", .{ linked.bytes.len, package.compile_budget_bytes });
     }
     if (linked.report.generated_function_count > package.compile_budget_functions) {
         allocator.free(linked.bytes);
-        return rejected(&guest, status_resource_limit, "ResourceLimit");
+        return rejectedFormat(&guest, status_resource_limit, "the package generates {d} functions and the compile budget is {d} functions [ResourceLimit: compile_budget_functions]", .{ linked.report.generated_function_count, package.compile_budget_functions });
     }
     guest.artifact = linked.bytes;
     guest.generated_object_sha256 = linked.report.package_object_sha256;

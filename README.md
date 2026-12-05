@@ -155,5 +155,6 @@ yourself, are `@luauc//luau:interpreter_wasm32_wasi` and
 | [`docs/source-package.md`](docs/source-package.md) | Closed source package |
 | [`docs/runtime-profile.md`](docs/runtime-profile.md) | Profiles and packs |
 | [`docs/embedding.md`](docs/embedding.md) | JavaScript and Wasmtime hosts |
+| [`docs/diagnostics.md`](docs/diagnostics.md) | Compile and run-time error messages |
 
 Apache-2.0 for project code. Luau keeps its own license; see [NOTICE](NOTICE).
