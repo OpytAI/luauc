@@ -2484,6 +2484,32 @@ extern "C" const LuaucRuntimePreparedCallV1 *luauc_runtime_v1_prepare_compiled_c
     return &gPreparedCall;
 }
 
+// Generated code returns INTERNAL_ERROR when it reaches a state the compiler treats as
+// unreachable, for example a dispatch target that has no arm. Name the generated function by its
+// package function id and, when the frame has a saved pc, the bytecode operation. luaG_runerror
+// adds the source line of the active frame.
+[[noreturn]] static void raiseGeneratedStatus(lua_State *L, uint32_t status, const char *kind) {
+    if (status != LUAUC_RUNTIME_V1_INTERNAL_ERROR)
+        luaG_runerror(L, "strict AOT %s returned invalid status %u", kind, status);
+    const CallInfo *frame = L->ci;
+    const Proto *proto = frame && ttisfunction(frame->func) && !clvalue(frame->func)->isC
+                             ? clvalue(frame->func)->l.p
+                             : nullptr;
+    const LuaucRuntimeProtoV1 *metadata =
+        proto ? static_cast<const LuaucRuntimeProtoV1 *>(proto->execdata) : nullptr;
+    if (!metadata)
+        luaG_runerror(L, "strict AOT %s reported an internal error", kind);
+    const char *source = proto->source ? getstr(proto->source) : "?";
+    const int pc = frame->savedpc && proto->code ? int(frame->savedpc - proto->code) - 1 : -1;
+    if (pc >= 0 && pc < proto->sizecode)
+        luaG_runerror(L,
+                      "strict AOT %s %u (parent %d) of %s reported an internal error at bytecode pc %d (opcode %u)",
+                      kind, metadata->function_id, int(metadata->parent_id), source, pc,
+                      unsigned(proto->code[pc] & 0xff));
+    luaG_runerror(L, "strict AOT %s %u (parent %d) of %s reported an internal error", kind,
+                  metadata->function_id, int(metadata->parent_id), source);
+}
+
 extern "C" void luauc_runtime_v1_finish_compiled_call(lua_State *L, uint32_t status) {
     if (!L || !L->ci)
         luaG_runerror(L, "strict AOT compiled call finish requires an active frame");
@@ -2494,7 +2520,7 @@ extern "C" void luauc_runtime_v1_finish_compiled_call(lua_State *L, uint32_t sta
     }
     if (status == LUAUC_RUNTIME_V1_UNSUPPORTED_TYPE)
         luaG_runerror(L, "strict AOT nested numeric tier received an unsupported value type");
-    luaG_runerror(L, "strict AOT nested function returned invalid status %u", status);
+    raiseGeneratedStatus(L, status, "nested function");
 }
 
 static uint32_t callAotFunction(lua_State *L, StkId function, int32_t resultCount) {
@@ -2547,7 +2573,7 @@ static uint32_t callAotFunction(lua_State *L, StkId function, int32_t resultCoun
                 L, "strict AOT nested call reported yield without an installed continuation");
         return LUAUC_RUNTIME_V1_YIELDED;
     default:
-        luaG_runerror(L, "strict AOT nested function returned invalid status %u", status);
+        raiseGeneratedStatus(L, status, "nested function");
     }
 }
 
@@ -3913,7 +3939,7 @@ extern "C" void luauc_runtime_v1_enter(lua_State *L) {
             luaG_runerror(L, "strict AOT entry reported yield without an installed continuation");
         return;
     default:
-        luaG_runerror(L, "strict AOT generated function returned invalid status %u", status);
+        raiseGeneratedStatus(L, status, "generated function");
     }
 }
 

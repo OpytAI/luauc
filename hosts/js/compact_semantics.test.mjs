@@ -424,3 +424,27 @@ end
   assert.equal(result.text, expected, `${label}: ${JSON.stringify(result)}`);
   assert.equal(result.number, expected.split(",").length, `${label}: ${JSON.stringify(result)}`);
 }
+
+
+// table.insert(t, k) on a table built from a non-empty literal. After SETLIST the optimizer keeps
+// a LOAD_POINTER of the table between CHECK_SAFE_ENV and the append, so the constant-append path
+// must look past it to find the guard. Expected results come from the pinned Luau interpreter.
+for (const [label, source, expectedNumber, expectedText] of [
+  ["literal table, constant", "return function(n, text)\n    local t = { \"a\", \"b\" }\n    table.insert(t, \"c\")\n    return #t, t[3]\nend\n", 3, "c"],
+  ["empty table, constant", "return function(n, text)\n    local t = {}\n    table.insert(t, \"c\")\n    return #t, t[1]\nend\n", 1, "c"],
+  ["literal table, register value", "return function(n, text)\n    local t = { \"a\", \"b\" }\n    local x = tostring(3)\n    table.insert(t, x)\n    return #t, t[3]\nend\n", 3, "3"],
+  ["literal table, length index", "return function(n, text)\n    local t = { \"a\", \"b\" }\n    t[#t + 1] = \"c\"\n    return #t, t[3]\nend\n", 3, "c"],
+  ["literal table, two constants", "return function(n, text)\n    local t = { \"a\", \"b\" } table.insert(t, \"c\") table.insert(t, \"d\") return #t, t[4]\nend\n", 4, "d"],
+  ["literal table, number constant", "return function(n, text)\n    local t = { 1, 2 } table.insert(t, 9) return #t, tostring(t[3])\nend\n", 3, "9"],
+  ["literal table, boolean constant", "return function(n, text)\n    local t = { \"a\" } table.insert(t, true) return #t, tostring(t[2])\nend\n", 2, "true"],
+  ["literal table, constant in a loop", "return function(n, text)\n    local t = { \"a\" } for i = 1, 3 do table.insert(t, \"x\") end return #t, table.concat(t, \",\")\nend\n", 4, "a,x,x,x"],
+  ["hash literal, constant", "return function(n, text)\n    local t = { k = 1 } table.insert(t, \"c\") return #t, t[1]\nend\n", 1, "c"],
+  ["frozen literal, readonly error", "return function(n, text)\n    local t = table.freeze({ \"a\" }) local ok = pcall(table.insert, t, \"c\") return #t, tostring(ok)\nend\n", 1, "false"],
+  ["literal table passed to a function", "return function(n, text)\n    local t = { \"a\", \"b\" } local function f(u) table.insert(u, \"c\") return #u end return f(t), t[3]\nend\n", 3, "c"],
+]) {
+  const compilation = await compilePackage(compiler, profile, pack, [{ name: "main", source }]);
+  const result = invoke(instantiateArtifact(compilation.artifact), 3, "t");
+  assert.equal(result.status, 0, `${label}: ${JSON.stringify(result)}`);
+  assert.equal(result.number, expectedNumber, `${label}: ${JSON.stringify(result)}`);
+  assert.equal(result.text, expectedText, `${label}: ${JSON.stringify(result)}`);
+}

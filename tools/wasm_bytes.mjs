@@ -940,7 +940,7 @@ export function parseRuntimeProfile(bytes) {
 
 export const PIN = "luau-0.725+luauc-patches";
 export const LUAU_PIN_DIGEST = "e51ead5f541633693d548057e0431927f3036c13b185fdb37fbc3f5a261e6676";
-export const FRONTEND_CONTRACT_DIGEST = "738b75004fc1f80ff891fd883ae70eac3d657c9c0162099646926e33ebabd44c";
+export const FRONTEND_CONTRACT_DIGEST = "0f8b05aedc5c9be4809650846071b86f4c2b964e0a6620a029a03709df7d6826";
 
 export function finishDocument(document) {
   const withoutHash = { ...document };

@@ -37,7 +37,7 @@ if (descriptionView.getUint32(0, true) !== 1 || descriptionView.getUint32(8, tru
   throw new Error("compiler description drifted");
 release(description);
 
-const frontendContract = Buffer.from("738b75004fc1f80ff891fd883ae70eac3d657c9c0162099646926e33ebabd44c", "hex");
+const frontendContract = Buffer.from("0f8b05aedc5c9be4809650846071b86f4c2b964e0a6620a029a03709df7d6826", "hex");
 
 function createContext(profile, pack, expectedStatus = 0) {
   const profileInput = allocation(profile), packInput = allocation(pack), result = allocation(72);
@@ -280,7 +280,7 @@ const packExports = new WebAssembly.Module(hostModulesPack);
 if (!WebAssembly.Module.exports(packExports).some((item) => item.name === "luauc_runtime_v1_host_module_missing" && item.kind === "function"))
   throw new Error("host-module pack does not export luauc_runtime_v1_host_module_missing");
 const unlistedHostRequire = compile(hostModulesContext.handle, canonicalRequest('local loaded = require("nope") return loaded', hostModulesContext.profileDigest, hostModulesContext.packDigest));
-if (unlistedHostRequire.status !== 4 || !unlistedHostRequire.diagnostic.includes("UnsupportedControlFlow") || !unlistedHostRequire.diagnostic.includes("during nope"))
+if (unlistedHostRequire.status !== 4 || !unlistedHostRequire.diagnostic.startsWith('ModuleNotInPackage: require("nope"): module not in package'))
   throw new Error(`unlisted host-module require was not rejected: ${unlistedHostRequire.status}/${unlistedHostRequire.diagnostic}`);
 const collidingHostRequire = compile(hostModulesContext.handle, canonicalRequest([
   { name: "hash", source: "return 1" },

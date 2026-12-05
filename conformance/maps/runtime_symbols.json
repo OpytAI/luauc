@@ -3,7 +3,7 @@
   "generator_version": "luauc-runtime-symbols-v1",
   "pin": "luau-0.725+luauc-patches",
   "luau_pin_digest": "e51ead5f541633693d548057e0431927f3036c13b185fdb37fbc3f5a261e6676",
-  "frontend_contract_digest": "738b75004fc1f80ff891fd883ae70eac3d657c9c0162099646926e33ebabd44c",
+  "frontend_contract_digest": "0f8b05aedc5c9be4809650846071b86f4c2b964e0a6620a029a03709df7d6826",
   "input_sha256": {
     "runtime_symbols_bzl": "1649e1792f8818961e7144f0e8b811fdbd197ab3feb95c498aa75b8e366be4e8",
     "aot_runtime_v1_h": "35aed5f3bce4817725fc9286f668af5a8c6bd04652ca209af2ab086d306b0f85",
@@ -215,5 +215,5 @@
     "match": "symbol_name",
     "note": "Generated objects export this data symbol; the linker matches it by name, not as a pack function export. Object import modules are rewritten to generated_runtime_module before resolution."
   },
-  "canonical_hash": "bd3f04b7c926b91946e782ca3b7af8c30b03d4e7d8a53b9f8e6c962f4f2ae3d7"
+  "canonical_hash": "37de4028c05bbc0a12e3b8316b5ba1cfcfede8c5f543fc46799096387e9e1c01"
 }

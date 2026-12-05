@@ -52,6 +52,7 @@ const contractInputs = [
   "third_party/luau/patches/0024-aot-compact-control-operations.patch",
   "third_party/luau/patches/0025-aot-literal-key-templates.patch",
   "third_party/luau/patches/0026-closed-table-field-liveness.patch",
+  "third_party/luau/patches/0027-parser-fatal-unwind.patch",
 ].sort();
 
 function frontendContractDigest() {
@@ -405,6 +406,27 @@ if (!first.snapshot.equals(second.snapshot)) throw new Error("identical input pr
 const invalid = compile("local =", "@frontend/syntax-error.luau");
 if (invalid.status !== 2 || invalid.snapshot.length !== 0 || invalid.diagnostic.length === 0)
   throw new Error(`syntax failure was not a structured diagnostic: ${JSON.stringify(invalid)}`);
+
+// A fatal parse error (the error limit or the recursion limit) must return a diagnostic. It must
+// not trap the frontend. The two-line input is model prose that reaches the error limit.
+for (const [label, text, expected] of [
+  [
+    "model prose",
+    ".*n e**:n a**.u d g t o**O o**.I e r e d o**r i**(:1-6-6\n.*s*''e a**d r**w a s t**2 e c s**. 3 b e**1 n-e g**t**$0**.\n",
+    "Expected identifier when parsing expression, got '.'",
+  ],
+  ["one hundred errors", "a b\n".repeat(50), "Incomplete statement: expected assignment or a function call"],
+  ["nested parentheses", `return ${"(".repeat(1100)}1${")".repeat(1100)}`, "Exceeded allowed recursion depth"],
+  ["unary chain", `return ${"- ".repeat(1200)}1`, "Exceeded allowed recursion depth"],
+  ["concatenation chain", `return ${Array(1200).fill('"a"').join(" .. ")}`, "Exceeded allowed recursion depth"],
+]) {
+  const fatal = compile(text, `@frontend/fatal-${label.replaceAll(" ", "-")}.luau`);
+  if (fatal.status !== 2 || fatal.snapshot.length !== 0 || !fatal.diagnostic.includes(expected))
+    throw new Error(`${label}: fatal parse error was not a structured diagnostic: ${JSON.stringify(fatal)}`);
+}
+const afterFatal = compile(source, "@frontend/closed-graph.luau");
+if (afterFatal.status !== 0 || !afterFatal.snapshot.equals(first.snapshot))
+  throw new Error(`frontend changed after a fatal parse error: ${afterFatal.status}: ${afterFatal.diagnostic}`);
 
 const closedFields = `
 local methods = {

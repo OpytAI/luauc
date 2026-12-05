@@ -981,14 +981,21 @@ pub noinline fn tableInsertAppendPatternAt(self: anytype, cluster_start: u32) Er
         source = (try fallbackConstantRegister(self, constant_number orelse return null)) orelse
             return null;
     } else if (constant_id != null) {
-        // A fresh table needs no CHECK_READONLY. The call's CHECK_SAFE_ENV guard still names the
-        // builtin, and the killed guards between it and the append are NOPs.
-        const safe_env_commands = [_]snapshot_v1.IrCommand{ .check_safe_env, .nop, .nop, .nop, .nop };
-        if (cluster_start < safe_env_commands.len)
-            return null;
-        const guard_id = cluster_start - @as(u32, @intCast(safe_env_commands.len));
-        if (!try self.commandRangeMatches(guard_id, &safe_env_commands))
-            return null;
+        // A table whose readonly state is known needs no CHECK_READONLY. The call's CHECK_SAFE_ENV
+        // guard still names the builtin. Between it and the append are the killed guards (NOPs)
+        // and, when the table pointer is not already known (a literal after SETLIST), the
+        // LOAD_POINTER that the append reads.
+        var guard_id = cluster_start;
+        while (true) {
+            if (guard_id == 0 or cluster_start - guard_id >= 6)
+                return null;
+            guard_id -= 1;
+            const between = try self.instruction(guard_id);
+            if (between.command == .check_safe_env)
+                break;
+            if (between.command != .nop and guard_id != length_pointer.value)
+                return null;
+        }
         self.requireSingleCompilableBlockRange(guard_id, finish) catch return null;
         const guard = try self.instruction(guard_id);
         if (guard.operand_count != 1)

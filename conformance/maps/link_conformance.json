@@ -3,7 +3,7 @@
   "generator_version": "luauc-link-conformance-v1",
   "pin": "luau-0.725+luauc-patches",
   "luau_pin_digest": "e51ead5f541633693d548057e0431927f3036c13b185fdb37fbc3f5a261e6676",
-  "frontend_contract_digest": "738b75004fc1f80ff891fd883ae70eac3d657c9c0162099646926e33ebabd44c",
+  "frontend_contract_digest": "0f8b05aedc5c9be4809650846071b86f4c2b964e0a6620a029a03709df7d6826",
   "objects": [
     {
       "name": "embed_lib",
@@ -214,7 +214,7 @@
         "function_count": 100
       },
       "production": {
-        "sha256": "077d128722b9a376f8089848c6429e3e227addba6e14a75c35e77cf5786e9a56",
+        "sha256": "43636370d208eaf30ba46a7c806147730fb501234af06467d170d96ec3c8126c",
         "export_names": [
           "__stack_pointer",
           "_start",
@@ -239,7 +239,7 @@
           "memory"
         ],
         "memory_min": 1024,
-        "function_count": 1090
+        "function_count": 1091
       }
     },
     {
@@ -285,7 +285,7 @@
         "function_count": 11
       },
       "production": {
-        "sha256": "20877e717c900703df882172c3add6fa2314cfe1234d1c500dc6d04bb76d7810",
+        "sha256": "850b7a27fad2e9d217cbe20edcfe2a18633f4e6e757a3e528337ff258c2874d7",
         "export_names": [
           "__stack_pointer",
           "_start",
@@ -310,7 +310,7 @@
           "memory"
         ],
         "memory_min": 1024,
-        "function_count": 963
+        "function_count": 964
       }
     },
     {
@@ -361,7 +361,7 @@
         "function_count": 16
       },
       "production": {
-        "sha256": "a3e59ae54252802222e369b052b282dfae6876788ef3275dfcffa6e36efc5cea",
+        "sha256": "54bba68954b47ce6c74870e9a27e36244e8dbf85dc0687c0f16aabdce653d409",
         "export_names": [
           "__stack_pointer",
           "_start",
@@ -386,7 +386,7 @@
           "memory"
         ],
         "memory_min": 1024,
-        "function_count": 968
+        "function_count": 969
       }
     },
     {
@@ -444,7 +444,7 @@
         "function_count": 13
       },
       "production": {
-        "sha256": "3d1a6a1cdccc57336aec83a0ed35f8b3ac7a221d67ebaad188e3b1cc1fa456cc",
+        "sha256": "484fca2e887bebf2dc5d60284289a66f18445f8e20e77425309c193a45af901c",
         "export_names": [
           "__stack_pointer",
           "_start",
@@ -469,7 +469,7 @@
           "memory"
         ],
         "memory_min": 1024,
-        "function_count": 973
+        "function_count": 974
       }
     },
     {
@@ -522,7 +522,7 @@
         "function_count": 18
       },
       "production": {
-        "sha256": "357fd06885f9d448eb2240bad894bd8dc2e3fca31900b54df377b377668a37ae",
+        "sha256": "970a025b2e29c44789930969cd5701db5cf5988497e15da53f5f139407d24386",
         "export_names": [
           "__stack_pointer",
           "_start",
@@ -547,7 +547,7 @@
           "memory"
         ],
         "memory_min": 1024,
-        "function_count": 975
+        "function_count": 976
       }
     },
     {
@@ -573,5 +573,5 @@
       "production": null
     }
   ],
-  "canonical_hash": "523dad50b587f7c1aa3b9d117e062c077eb86aa064b7c8ed53193ec61d3b48c7"
+  "canonical_hash": "b98781cf1953c8f77af46978e2f23ac74f5c1d8b33a7d7fba14113244ea7023a"
 }

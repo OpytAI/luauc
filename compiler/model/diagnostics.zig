@@ -50,6 +50,21 @@ pub fn recordPhase(error_name: []const u8, phase: []const u8) void {
     length = rendered.len;
 }
 
+/// A static require names a module that is neither in the package nor a host module.
+pub fn recordModuleNotInPackage(path: []const u8) void {
+    if (length != 0)
+        return;
+    const prefix = "ModuleNotInPackage: require(\"";
+    const suffix = "\"): module not in package";
+    const ellipsis = "...";
+    // A long module name is shortened so the message still fits and still names the module.
+    const room = buffer.len - prefix.len - suffix.len - ellipsis.len;
+    const shown = if (path.len > room) path[0..room] else path;
+    const marker = if (path.len > room) ellipsis else "";
+    const rendered = std.fmt.bufPrint(&buffer, "{s}{s}{s}{s}", .{ prefix, shown, marker, suffix }) catch return;
+    length = rendered.len;
+}
+
 pub fn message() []const u8 {
     return buffer[0..length];
 }

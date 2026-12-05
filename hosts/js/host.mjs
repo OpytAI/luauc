@@ -10,7 +10,7 @@ function hexBytes(hex) {
 }
 
 // Must match compiler/ir/frontend_identity_v1.zig frontend_contract_sha256.
-const FRONTEND_CONTRACT = hexBytes("738b75004fc1f80ff891fd883ae70eac3d657c9c0162099646926e33ebabd44c");
+const FRONTEND_CONTRACT = hexBytes("0f8b05aedc5c9be4809650846071b86f4c2b964e0a6620a029a03709df7d6826");
 
 function bytes(value) {
   if (typeof value === "string") return encoder.encode(value);

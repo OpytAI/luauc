@@ -285,6 +285,7 @@ pub const Error = snapshot_v1.Error || static_package_v1.Error || wasm.Error || 
     UnsupportedCondition,
     UnsupportedControlFlow,
     HostModuleCollision,
+    ModuleNotInPackage,
     InvalidHostModuleList,
     InvalidOperandCount,
     InvalidOperandType,
@@ -1092,8 +1093,8 @@ pub fn classifyStaticRequire(
             .name = path,
         };
     }
-    diagnostics.recordPhase("UnsupportedControlFlow", path);
-    return Error.UnsupportedControlFlow;
+    diagnostics.recordModuleNotInPackage(path);
+    return Error.ModuleNotInPackage;
 }
 
 pub fn scanImportNeeds(snapshot: snapshot_v1.Snapshot, function_id: u32, static_package: bool, needs: *ImportNeeds) Error!void {

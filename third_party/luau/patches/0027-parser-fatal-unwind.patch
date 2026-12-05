@@ -1,0 +1,160 @@
+diff --git a/Ast/include/Luau/Lexer.h b/Ast/include/Luau/Lexer.h
+--- a/Ast/include/Luau/Lexer.h
++++ b/Ast/include/Luau/Lexer.h
+@@ -206,6 +206,10 @@
+ 
+     std::optional<Lexer::BraceType> peekBraceStackTop();
+ 
++    // luauc PATCH: move to end of input so a fatal parse error unwinds the parser through its
++    // ordinary end-of-file paths. The guest has no C++ exception handling.
++    void skipToEnd();
++
+ private:
+     char peekch() const;
+     char peekch(unsigned int lookahead) const;
+diff --git a/Ast/include/Luau/Parser.h b/Ast/include/Luau/Parser.h
+--- a/Ast/include/Luau/Parser.h
++++ b/Ast/include/Luau/Parser.h
+@@ -418,6 +418,12 @@
+ 
+     void incrementRecursionCounter(const char* context);
+ 
++    // luauc PATCH: a fatal parse error without C++ exception handling. Upstream throws ParseError
++    // and Parser::parse catches it. Here the first fatal error is stored, later reports are
++    // dropped, and the lexer moves to end of input so every caller returns through its ordinary
++    // end-of-file path. Parser::parse then returns the same result as the upstream catch.
++    void luaucFatal(const Location& location, const char* format, ...) LUAU_PRINTF_ATTR(3, 4);
++
+     void report(const Location& location, const char* format, va_list args);
+     void report(const Location& location, const char* format, ...) LUAU_PRINTF_ATTR(3, 4);
+ 
+@@ -529,6 +535,9 @@
+ 
+     std::vector<ParseError> parseErrors;
+ 
++    // luauc PATCH: the stored fatal error (see luaucFatal).
++    std::optional<ParseError> luaucFatalError;
++
+     std::vector<unsigned int> matchRecoveryStopOnToken;
+ 
+     DenseHashMap<AstName, Location> declaredExportBindings;
+diff --git a/Ast/src/Lexer.cpp b/Ast/src/Lexer.cpp
+--- a/Ast/src/Lexer.cpp
++++ b/Ast/src/Lexer.cpp
+@@ -390,6 +390,13 @@
+     return lexeme;
+ }
+ 
++void Lexer::skipToEnd()
++{
++    offset = unsigned(bufferSize);
++    braceStack.clear();
++    lexeme = Lexeme(Location(position(), 0), Lexeme::Eof);
++}
++
+ void Lexer::nextline()
+ {
+     while (peekch() != 0 && peekch() != '\r' && !isNewline(peekch()))
+diff --git a/Ast/src/Parser.cpp b/Ast/src/Parser.cpp
+--- a/Ast/src/Parser.cpp
++++ b/Ast/src/Parser.cpp
+@@ -251,9 +251,9 @@
+         root = p.parseChunk();
+         lines = p.lexer.current().location.end.line + (bufferSize > 0 && buffer[bufferSize - 1] != '\n');
+     });
+-    if (raised)
++    if (raised || p.luaucFatalError)
+     {
+-        ParseError err = luaucParserEh.take();
++        ParseError err = raised ? luaucParserEh.take() : *p.luaucFatalError;
+         // when catching a fatal error, append it to the list of non-fatal errors and return
+         p.parseErrors.push_back(err);
+ 
+@@ -284,9 +284,9 @@
+             p.parseErrors.emplace_back(eof.location, "Expected end of file");
+         }
+     });
+-    if (raised)
++    if (raised || p.luaucFatalError)
+     {
+-        ParseError err = luaucParserEh.take();
++        ParseError err = raised ? luaucParserEh.take() : *p.luaucFatalError;
+         // when catching a fatal error, append it to the list of non-fatal errors and return
+         p.parseErrors.push_back(err);
+ 
+@@ -3140,7 +3140,11 @@
+             break;
+ 
+         if (parts.size() > unsigned(FInt::LuauTypeLengthLimit) + optionalCount)
+-            ParseError::raise(parts.back()->location, "Exceeded allowed type length; simplify your type annotation to make the code compile");
++        {
++            // luauc PATCH: was ParseError::raise (see Parser::luaucFatal).
++            luaucFatal(parts.back()->location, "Exceeded allowed type length; simplify your type annotation to make the code compile");
++            break;
++        }
+     }
+ 
+     if (parts.size() == 1 && !isUnion && !isIntersection)
+@@ -3173,7 +3177,9 @@
+     }
+ 
+     LUAU_ASSERT(false);
+-    ParseError::raise(begin, "Composite type was not an intersection or union.");
++    // luauc PATCH: was ParseError::raise (see Parser::luaucFatal).
++    luaucFatal(begin, "Composite type was not an intersection or union.");
++    return parts.back();
+ }
+ 
+ AstTypeOrPack Parser::parseSimpleTypeOrPack()
+@@ -5228,12 +5234,31 @@
+ 
+     if (recursionCounter > unsigned(FInt::LuauRecursionLimit))
+     {
+-        ParseError::raise(lexer.current().location, "Exceeded allowed recursion depth; simplify your %s to make the code compile", context);
++        // luauc PATCH: was ParseError::raise (see Parser::luaucFatal).
++        luaucFatal(lexer.current().location, "Exceeded allowed recursion depth; simplify your %s to make the code compile", context);
+     }
+ }
+ 
++void Parser::luaucFatal(const Location& location, const char* format, ...)
++{
++    if (luaucFatalError)
++        return;
++
++    va_list args;
++    va_start(args, format);
++    std::string message = vformat(format, args);
++    va_end(args);
++
++    luaucFatalError.emplace(location, message);
++    lexer.skipToEnd();
++}
++
+ void Parser::report(const Location& location, const char* format, va_list args)
+ {
++    // luauc PATCH: after a fatal error the parser only unwinds. Upstream reports nothing more.
++    if (luaucFatalError)
++        return;
++
+     // To reduce number of errors reported to user for incomplete statements, we skip multiple errors at the same location
+     // For example, consider 'local a = (((b + ' where multiple tokens haven't been written yet
+     if (!parseErrors.empty() && location == parseErrors.back().getLocation())
+@@ -5243,12 +5268,16 @@
+ 
+     // when limited to a single error, behave as if the error recovery is disabled
+     if (FInt::LuauParseErrorLimit == 1)
+-        luaucParserEh.raise(ParseError(location, message)); // luauc PATCH: was `throw`
++    {
++        // luauc PATCH: was `throw` (see Parser::luaucFatal).
++        luaucFatal(location, "%s", message.c_str());
++        return;
++    }
+ 
+     parseErrors.emplace_back(location, message);
+ 
+     if (parseErrors.size() >= unsigned(FInt::LuauParseErrorLimit) && !options.noErrorLimit)
+-        ParseError::raise(location, "Reached error limit (%d)", int(FInt::LuauParseErrorLimit));
++        luaucFatal(location, "Reached error limit (%d)", int(FInt::LuauParseErrorLimit)); // luauc PATCH: was ParseError::raise
+ }
+ 
+ void Parser::report(const Location& location, const char* format, ...)

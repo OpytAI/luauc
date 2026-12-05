@@ -25,7 +25,7 @@
     "upstream_member_count": 34,
     "project_adapter_member_count": 1,
     "member_name_policy": "sorted Luau source index plus project adapter label",
-    "canonical_member_set_sha256": "90023982bf5a8e9a5800384d86857e0c79a9b80957d0e4e515bad5055b1eeb42"
+    "canonical_member_set_sha256": "28d9632f6d5ac3ed42fe5bc231ccc8830f6c07cd71e4b3e55fc8ac909c9373c6"
   },
   "members": [
     {
@@ -236,7 +236,7 @@
       "name": "runtime_call_frame_object.o",
       "source": "runtime/src/call_frame.cpp",
       "owner": "luauc",
-      "sha256": "d5e9d1c4d0fee2cbcf2c8f3a03a11bfd832e08c51c8887b32a8898f94e730a55"
+      "sha256": "218f07a2d2d1585a3c0469a853d5e79595a3c6797efa0139e91d3af9a84139ff"
     }
   ],
   "forbidden_members": [

@@ -6,7 +6,7 @@ import { join } from "node:path";
 if (!process.env.RUNFILES_DIR) throw new Error("RUNFILES_DIR is not set");
 const runfile = (value) => value.startsWith("/") ? value : join(process.env.RUNFILES_DIR, value);
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest();
-const frontendContract = Buffer.from("738b75004fc1f80ff891fd883ae70eac3d657c9c0162099646926e33ebabd44c", "hex");
+const frontendContract = Buffer.from("0f8b05aedc5c9be4809650846071b86f4c2b964e0a6620a029a03709df7d6826", "hex");
 const source = "return function(value, text) return value * 3 + 1, text .. ':' .. value end";
 const maxRequestBytes = 16 * 1024 * 1024;
 

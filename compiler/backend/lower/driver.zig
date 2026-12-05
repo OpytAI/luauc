@@ -431,6 +431,134 @@ fn numberValueLocals(
     }
 }
 
+/// True when the dispatcher has an arm for this block.
+fn blockHasArm(
+    context: anytype,
+    block_id: u32,
+    block: snapshot_v1.IrBlock,
+    straight_inlined: []const bool,
+    forced_arms: []const bool,
+) Error!bool {
+    if (block_id < straight_inlined.len and straight_inlined[block_id])
+        return false;
+    const forced = block_id < forced_arms.len and forced_arms[block_id];
+    const ordinary_fallback = block.kind == .fallback and try context.supportsOrdinaryCallFallback(block);
+    const bypassed = !forced and !ordinary_fallback and try admission.isBypassedEmissionBlock(context, block_id, block);
+    if (bypassed)
+        return false;
+    if (block.kind.isCompilable() and !block.isEmpty())
+        return true;
+    return block.kind == .fallback and try admission.supportsFallback(context, block);
+}
+
+fn appendRangeTargets(
+    allocator: std.mem.Allocator,
+    snapshot: snapshot_v1.Snapshot,
+    function: snapshot_v1.IrFunction,
+    start: u32,
+    finish: u32,
+    targets: *std.ArrayList(u32),
+) Error!void {
+    if (start > finish)
+        return;
+    var instruction_id = start;
+    while (instruction_id <= finish) : (instruction_id += 1) {
+        const instruction_value = try snapshot.irInstruction(function, instruction_id);
+        var operand_id: u32 = 0;
+        while (operand_id < instruction_value.operand_count) : (operand_id += 1) {
+            const operand_value = try snapshot.irOperand(instruction_value, operand_id);
+            if (operand_value.kind == .block)
+                try targets.append(allocator, operand_value.value);
+        }
+    }
+}
+
+/// True when the block can be lowered as an arm of its own. Each value it reads is produced inside
+/// the block, and it has nothing that needs a continuation of its own (calls and interrupts get
+/// continuations only when planning sees them in an arm).
+fn standaloneArmSafe(snapshot: snapshot_v1.Snapshot, function: snapshot_v1.IrFunction, block: snapshot_v1.IrBlock) Error!bool {
+    if (block.isEmpty() or block.start > block.finish)
+        return false;
+    var instruction_id = block.start;
+    while (instruction_id <= block.finish) : (instruction_id += 1) {
+        const instruction_value = try snapshot.irInstruction(function, instruction_id);
+        switch (instruction_value.command) {
+            .call, .interrupt, .get_cached_import => return false,
+            else => if (instruction_value.command == abi.ir_cmd_forgloop or
+                instruction_value.command == abi.ir_cmd_forgloop_fallback)
+                return false,
+        }
+        var operand_id: u32 = 0;
+        while (operand_id < instruction_value.operand_count) : (operand_id += 1) {
+            const operand_value = try snapshot.irOperand(instruction_value, operand_id);
+            if (operand_value.kind == .instruction and
+                (operand_value.value < block.start or operand_value.value >= instruction_id))
+                return false;
+        }
+    }
+    return true;
+}
+
+/// A continuation arm resumes a block in the middle. It emits the rest of the block with the
+/// ordinary range emitter, so each branch target leaves through the dispatcher. Straight-line
+/// planning drops the arm of a block that is copied into its only predecessor (a direct loop
+/// body), and a specialized block owns its fallback. The resumed suffix still dispatches to
+/// those blocks, so give each block that a continuation arm can reach an arm of its own.
+fn keepContinuationTargets(
+    allocator: std.mem.Allocator,
+    context: anytype,
+    snapshot: snapshot_v1.Snapshot,
+    function: snapshot_v1.IrFunction,
+    call_continuations: []const model.CallContinuation,
+    straight_inlined: []bool,
+    forced_arms: []bool,
+) Error!void {
+    var pending: std.ArrayList(u32) = .empty;
+    defer pending.deinit(allocator);
+    for (call_continuations) |continuation| {
+        switch (continuation.action) {
+            .call_suffix => |suffix| try appendRangeTargets(allocator, snapshot, function, suffix.suffix_start, suffix.block_finish, &pending),
+            .interrupt_suffix => |suffix| try appendRangeTargets(allocator, snapshot, function, suffix.interrupt_id, suffix.block_finish, &pending),
+            .static_require_interrupt => |suffix| try appendRangeTargets(allocator, snapshot, function, suffix.suffix_start, suffix.block_finish, &pending),
+            .generic_iteration => |pattern| {
+                try pending.append(allocator, pattern.repeat_target);
+                try pending.append(allocator, pattern.exit_target);
+            },
+            .interrupt_block_retry => |retry| try pending.append(allocator, retry.block_id),
+        }
+    }
+    const visited = try allocator.alloc(bool, function.block_count);
+    defer allocator.free(visited);
+    @memset(visited, false);
+    while (pending.pop()) |target| {
+        if (target >= function.block_count or visited[target])
+            continue;
+        visited[target] = true;
+        const block = try snapshot.irBlock(function, target);
+        if (block.isEmpty() or try blockHasArm(context, target, block, straight_inlined, forced_arms))
+            continue;
+        // A block that reads values from its owner or needs its own continuation cannot stand alone.
+        if (!try standaloneArmSafe(snapshot, function, block))
+            continue;
+        if (straight_inlined[target]) {
+            // Its code stays copied in the predecessor. The extra arm serves the continuation.
+            straight_inlined[target] = false;
+        } else if (block.kind == .fallback or block.kind.isCompilable()) {
+            // A bypassed block is folded into the arm that owns it, for example a fallback or
+            // a string comparison. The extra arm serves the continuation.
+            forced_arms[target] = true;
+        } else {
+            continue;
+        }
+        if (!try blockHasArm(context, target, block, straight_inlined, forced_arms)) {
+            forced_arms[target] = false;
+            continue;
+        }
+        // The new arm leaves through the dispatcher too.
+        try appendRangeTargets(allocator, snapshot, function, block.start, block.finish, &pending);
+    }
+}
+
 fn lowerFunction(
     allocator: std.mem.Allocator,
     snapshot: snapshot_v1.Snapshot,
@@ -783,6 +911,14 @@ fn lowerFunction(
         diagnostics.recordPhase(@errorName(err), "straight line");
         return err;
     };
+    // Forced arms belong to blocks that a continuation arm dispatches to (see keepContinuationTargets).
+    const forced_arms = try allocator.alloc(bool, function.block_count);
+    defer allocator.free(forced_arms);
+    @memset(forced_arms, false);
+    keepContinuationTargets(allocator, &context, snapshot, function, call_continuations, straight_inlined, forced_arms) catch |err| {
+        diagnostics.recordPhase(@errorName(err), "continuation targets");
+        return err;
+    };
     context.straight_inlined = straight_inlined;
 
     const DispatchCase = union(enum) { block: u32, continuation: u32 };
@@ -792,31 +928,11 @@ fn lowerFunction(
     block_id = 0;
     while (block_id < function.block_count) : (block_id += 1) {
         const block = try snapshot.irBlock(function, block_id);
-        const ordinary_fallback = if (block.kind == .fallback)
-            context.supportsOrdinaryCallFallback(block) catch |err| {
-                diagnostics.recordBlock(@errorName(err), block_id);
-                return err;
-            }
-        else
-            false;
-        const bypassed = if (ordinary_fallback)
-            false
-        else
-            admission.isBypassedEmissionBlock(context, block_id, block) catch |err| {
-                diagnostics.recordBlock(@errorName(err), block_id);
-                return err;
-            };
-        const fallback_supported = if (block.kind == .fallback and !bypassed)
-            admission.supportsFallback(context, block) catch |err| {
-                diagnostics.recordBlock(@errorName(err), block_id);
-                return err;
-            }
-        else
-            false;
-        const straight_inlined_block = block_id < context.straight_inlined.len and context.straight_inlined[block_id];
-        const emit_block = !straight_inlined_block and
-            ((block.kind.isCompilable() and !block.isEmpty() and !bypassed) or
-                (block.kind == .fallback and !bypassed and fallback_supported));
+        const emit_block = blockHasArm(&context, block_id, block, straight_inlined, forced_arms) catch |err| {
+            diagnostics.recordBlock(@errorName(err), block_id);
+            return err;
+        };
+        const straight_inlined_block = block_id < straight_inlined.len and straight_inlined[block_id];
         if (emit_block) {
             try cases.append(allocator, .{ .block = block_id });
             max_dispatch = @max(max_dispatch, block_id);
